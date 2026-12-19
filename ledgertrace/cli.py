@@ -1,0 +1,145 @@
+"""Typer CLI for LedgerTrace financial ledger seeding, sandboxed tools, and deterministic audits."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from ledgertrace.config import LedgerTraceSettings
+from ledgertrace.data.filings import seed_filings_database
+from ledgertrace.sandbox.python_sandbox import PythonSandbox
+from ledgertrace.sandbox.sql_sandbox import SqlSandbox
+from ledgertrace.verifiers.tax_rules import run_deterministic_audit
+
+app = typer.Typer(
+    name="ledgertrace",
+    help="LedgerTrace: AgentOps financial/tax sandboxed tools and deterministic verifiers.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+@app.command()
+def seed(
+    db_path: Annotated[
+        Path | None, typer.Option("--db-path", help="Override DuckDB filings database path.")
+    ] = None,
+) -> None:
+    """Seed the local DuckDB IRS Form 990, federal grant, and payroll tax ledger."""
+    settings = LedgerTraceSettings(ledger_db_path=db_path) if db_path else LedgerTraceSettings()
+    target = settings.resolved_db_path()
+    counts = seed_filings_database(target)
+    console.print(f"[green]Seeded DuckDB filings ledger at {target}[/green]")
+    for tbl, cnt in counts.items():
+        console.print(f"  - {tbl}: {cnt} rows")
+
+
+@app.command()
+def sql(
+    query: Annotated[str, typer.Argument(help="Read-only SELECT/WITH SQL query to run.")],
+    db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
+    max_rows: Annotated[int, typer.Option("--max-rows")] = 50,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Execute a read-only SQL query inside the DuckDB SQL sandbox."""
+    settings = LedgerTraceSettings(ledger_db_path=db_path) if db_path else LedgerTraceSettings()
+    sandbox = SqlSandbox(
+        settings.resolved_db_path(),
+        max_rows=max_rows,
+        timeout_seconds=settings.sql_timeout_seconds,
+    )
+    res = sandbox.execute(query)
+    if as_json:
+        typer.echo(res.model_dump_json(indent=2))
+        if not res.ok:
+            raise typer.Exit(code=1)
+        return
+
+    if not res.ok:
+        console.print(f"[red]SQL Sandbox Error:[/red] {res.error}")
+        raise typer.Exit(code=1)
+
+    table = Table(title=f"SQL Sandbox Result ({res.row_count} rows, {res.duration_ms}ms)")
+    for col in res.columns:
+        table.add_column(col)
+    for row in res.rows:
+        table.add_row(*[str(row.get(c, "")) for c in res.columns])
+    console.print(table)
+
+
+@app.command()
+def py(
+    code: Annotated[str, typer.Argument(help="Python code to execute in the zero-trust sandbox.")],
+    context_json: Annotated[str, typer.Option("--context", help="Optional JSON context dict.")] = "{}",
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Execute Python code inside the AST-validated, resource-limited subprocess sandbox."""
+    settings = LedgerTraceSettings()
+    context = json.loads(context_json)
+    sandbox = PythonSandbox(
+        timeout_seconds=settings.python_timeout_seconds,
+        max_cpu_seconds=settings.python_max_cpu_seconds,
+        max_memory_mb=settings.python_max_memory_mb,
+        max_output_bytes=settings.python_max_output_bytes,
+    )
+    res = sandbox.execute(code, context=context)
+    if as_json:
+        typer.echo(res.model_dump_json(indent=2))
+        if not res.ok:
+            raise typer.Exit(code=1)
+        return
+
+    if not res.ok:
+        console.print(f"[red]Python Sandbox Error:[/red] {res.error}")
+        raise typer.Exit(code=1)
+
+    if res.stdout:
+        console.print(res.stdout, end="")
+    if res.result is not None:
+        console.print(f"[cyan]result =[/cyan] {res.result}")
+
+
+@app.command()
+def verify(
+    ein: Annotated[str | None, typer.Option("--ein", help="Filter audit to a single EIN.")] = None,
+    db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Run deterministic IRS Form 990, federal grant, and Form 941 payroll tax verifiers."""
+    settings = LedgerTraceSettings(ledger_db_path=db_path) if db_path else LedgerTraceSettings()
+    report = run_deterministic_audit(settings.resolved_db_path(), ein=ein)
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+
+    table = Table(
+        title=(
+            f"Deterministic Audit Report — {report.passed_checks}/{report.total_checks} passed "
+            f"| HITL Required: {report.hitl_required}"
+        )
+    )
+    table.add_column("EIN")
+    table.add_column("Rule")
+    table.add_column("Severity")
+    table.add_column("HITL")
+    table.add_column("Message")
+    for f in report.findings:
+        sev_style = "green" if f.passed else ("red" if f.severity in {"CRITICAL", "HIGH"} else "yellow")
+        table.add_row(
+            f.ein,
+            f.rule_id,
+            f"[{sev_style}]{f.severity}[/{sev_style}]",
+            "YES" if f.requires_hitl else "no",
+            f.message,
+        )
+    console.print(table)
+
+
+if __name__ == "__main__":
+    app()
