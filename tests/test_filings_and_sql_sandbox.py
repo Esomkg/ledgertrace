@@ -98,3 +98,12 @@ def test_sql_sandbox_preserves_duplicate_column_names(seeded_db: Path) -> None:
     assert res.columns == ["ein", "ein_2", "org_name"]
     assert res.rows[0]["ein"] == "13-1624100"
     assert res.rows[0]["ein_2"] == "13-1624100"
+
+
+def test_sql_sandbox_allows_replace_string_function(seeded_db: Path) -> None:
+    sbx = SqlSandbox(seeded_db)
+    res = sbx.execute(
+        "SELECT REPLACE(ein, '-', '') AS ein_digits FROM form_990_filings WHERE ein = '13-1624100'"
+    )
+    assert res.ok is True
+    assert res.rows[0]["ein_digits"] == "131624100"

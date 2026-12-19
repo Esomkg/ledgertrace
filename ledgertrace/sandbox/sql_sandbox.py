@@ -21,7 +21,6 @@ _FORBIDDEN_SQL_KEYWORDS = {
     "DROP",
     "ALTER",
     "CREATE",
-    "REPLACE",
     "TRUNCATE",
     "ATTACH",
     "DETACH",
