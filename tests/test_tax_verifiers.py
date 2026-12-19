@@ -87,3 +87,18 @@ def test_ratio_checks_do_not_round_away_small_threshold_breaches() -> None:
     exp_findings = {f.rule_id: f for f in verify_functional_expenses(filing)}
     assert exp_findings["IRS_990_OVERHEAD_RATIO"].passed is False
     assert exp_findings["IRS_990_OVERHEAD_RATIO"].severity == "MEDIUM"
+
+
+def test_zero_expenses_with_positive_executive_compensation_flags_hitl() -> None:
+    filing = {
+        "ein": "22-2222222",
+        "org_name": "Zero Expense Org",
+        "fiscal_year": 2024,
+        "total_expenses": 0.00,
+        "executive_compensation": 250_000.00,
+    }
+    finding = verify_executive_compensation_ratio(filing)
+    assert finding.passed is False
+    assert finding.severity == "HIGH"
+    assert finding.requires_hitl is True
+    assert finding.actual_value is None

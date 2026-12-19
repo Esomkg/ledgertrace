@@ -146,8 +146,30 @@ def verify_executive_compensation_ratio(filing: dict[str, Any]) -> VerificationF
     """Flag excessive executive compensation exceeding 15% of total expenses."""
     exec_comp = _d(filing["executive_compensation"])
     total_exp = _d(filing["total_expenses"])
-    exact_ratio = exec_comp / total_exp if total_exp > 0 else Decimal("0")
-    passed = exec_comp <= EXEC_COMP_RATIO_LIMIT * total_exp if total_exp > 0 else True
+
+    if total_exp <= 0:
+        passed = exec_comp <= 0
+        return VerificationFinding(
+            rule_id="IRS_990_EXEC_COMP_RATIO",
+            rule_name="Executive Compensation Reasonableness Check (<= 15%)",
+            ein=filing["ein"],
+            org_name=filing["org_name"],
+            fiscal_year=int(filing["fiscal_year"]),
+            passed=passed,
+            severity="PASS" if passed else "HIGH",
+            expected_value=float(EXEC_COMP_RATIO_LIMIT),
+            actual_value=0.0 if passed else None,
+            variance=None,
+            message=(
+                "No executive compensation or expenses reported."
+                if passed
+                else f"Positive executive compensation (${exec_comp:,.2f}) reported with non-positive total expenses (${total_exp:,.2f})."
+            ),
+            requires_hitl=not passed,
+        )
+
+    exact_ratio = exec_comp / total_exp
+    passed = exec_comp <= EXEC_COMP_RATIO_LIMIT * total_exp
     display_ratio = exact_ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
     return VerificationFinding(
