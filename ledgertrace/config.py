@@ -1,0 +1,39 @@
+"""Runtime configuration for LedgerTrace."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class LedgerTraceSettings(BaseSettings):
+    """Environment-driven settings for LedgerTrace."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="LEDGERTRACE_",
+        env_file=".env",
+        extra="ignore",
+    )
+
+    data_dir: Path = Field(
+        default=Path(".ledgertrace"),
+        description="Local directory for DuckDB ledger files, traces, and artifacts.",
+    )
+    ledger_db_path: Path | None = Field(
+        default=None,
+        description="Explicit path to the DuckDB filings database (defaults to <data_dir>/filings.duckdb).",
+    )
+    sql_max_rows: int = Field(default=500, ge=1, le=10_000)
+    sql_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
+
+    python_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
+    python_max_cpu_seconds: int = Field(default=4, ge=1, le=30)
+    python_max_memory_mb: int = Field(default=256, ge=64, le=2048)
+    python_max_output_bytes: int = Field(default=65_536, ge=1024, le=1_048_576)
+
+    def resolved_db_path(self) -> Path:
+        if self.ledger_db_path is not None:
+            return self.ledger_db_path
+        return self.data_dir / "filings.duckdb"
