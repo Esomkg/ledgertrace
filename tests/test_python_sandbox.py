@@ -76,3 +76,16 @@ result = len(blob)
     assert res.ok is False
     assert res.error is not None
     assert "MemoryError" in res.error or "exited" in res.error.lower()
+
+
+def test_python_sandbox_enforces_output_byte_limit() -> None:
+    sbx = PythonSandbox(timeout_seconds=5.0, max_output_bytes=2048)
+    res = sbx.execute("print('x' * 10000)")
+    assert res.ok is False
+    assert res.error is not None
+    assert "exceeded" in res.error.lower()
+
+    res_large_result = sbx.execute("result = 'y' * 10000")
+    assert res_large_result.ok is False
+    assert res_large_result.error is not None
+    assert "exceeded" in res_large_result.error.lower()

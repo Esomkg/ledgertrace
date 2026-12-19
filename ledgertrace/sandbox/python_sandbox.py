@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,7 @@ code = payload["code"]
 context = payload.get("context") or {}
 max_cpu = int(payload["max_cpu_seconds"])
 max_mem_bytes = int(payload["max_memory_mb"]) * 1024 * 1024
+max_output_bytes = int(payload["max_output_bytes"])
 allowed_imports = set(payload["allowed_imports"])
 
 # Apply OS-level resource ceilings before running untrusted code
@@ -129,8 +131,21 @@ safe_builtins = {
     "RuntimeError": RuntimeError,
 }
 
+class _BoundedStringIO(io.StringIO):
+    def __init__(self, limit_bytes: int) -> None:
+        super().__init__()
+        self._limit_bytes = limit_bytes
+        self._written_bytes = 0
+
+    def write(self, s: str) -> int:
+        chunk_bytes = len(s.encode("utf-8", errors="ignore"))
+        if self._written_bytes + chunk_bytes > self._limit_bytes:
+            raise RuntimeError(f"Sandbox output exceeded {self._limit_bytes} bytes limit.")
+        self._written_bytes += chunk_bytes
+        return super().write(s)
+
 sandbox_globals = {"__builtins__": safe_builtins, "context": context}
-stdout_buf = io.StringIO()
+stdout_buf = _BoundedStringIO(max_output_bytes)
 
 try:
     compiled = compile(code, "<ledgertrace-sandbox>", "exec")
@@ -143,16 +158,19 @@ try:
         serializable_result = raw_result
     except TypeError:
         serializable_result = str(raw_result)
-    sys.stdout.write(json.dumps({
+    envelope = json.dumps({
         "ok": True,
         "stdout": stdout_buf.getvalue(),
         "result": serializable_result,
         "error": None,
-    }))
+    })
+    if len(envelope.encode("utf-8")) > max_output_bytes:
+        raise RuntimeError(f"Sandbox output exceeded {max_output_bytes} bytes limit.")
+    sys.stdout.write(envelope)
 except BaseException as exc:
     sys.stdout.write(json.dumps({
         "ok": False,
-        "stdout": stdout_buf.getvalue(),
+        "stdout": stdout_buf.getvalue()[:max_output_bytes],
         "result": None,
         "error": f"{type(exc).__name__}: {exc}",
     }))
@@ -236,9 +254,13 @@ class PythonSandbox:
                 "context": context or {},
                 "max_cpu_seconds": self.max_cpu_seconds,
                 "max_memory_mb": self.max_memory_mb,
+                "max_output_bytes": self.max_output_bytes,
                 "allowed_imports": sorted(self.allowed_imports),
             }
-        )
+        ).encode("utf-8")
+
+        max_wire_bytes = self.max_output_bytes + 4096
+        max_stderr_bytes = 8192
 
         with tempfile.TemporaryDirectory(prefix="ledgertrace_sbx_") as tmpdir:
             proc = subprocess.Popen(
@@ -248,31 +270,87 @@ class PythonSandbox:
                 stderr=subprocess.PIPE,
                 cwd=tmpdir,
                 env={"PATH": "", "PYTHONIOENCODING": "utf-8"},
-                text=True,
             )
+            assert proc.stdin is not None
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+
             try:
-                raw_out, raw_err = proc.communicate(
-                    input=payload,
-                    timeout=self.timeout_seconds,
-                )
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                return PythonSandboxResult(
-                    ok=False,
-                    timed_out=True,
-                    duration_ms=round((time.perf_counter() - start) * 1000, 3),
-                    error=f"Python sandbox timed out after {self.timeout_seconds}s.",
-                )
+                proc.stdin.write(payload)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+            stdout_chunks = bytearray()
+            stderr_chunks = bytearray()
+            output_exceeded = False
+            timed_out = False
+            deadline = time.monotonic() + self.timeout_seconds
+
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+            sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+            try:
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        proc.kill()
+                        break
+                    events = sel.select(timeout=remaining)
+                    if not events:
+                        timed_out = True
+                        proc.kill()
+                        break
+                    for key, _ in events:
+                        chunk = key.fileobj.read1(4096) if hasattr(key.fileobj, "read1") else key.fileobj.read(4096)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            continue
+                        if key.data == "stdout":
+                            stdout_chunks.extend(chunk)
+                            if len(stdout_chunks) > max_wire_bytes:
+                                output_exceeded = True
+                                proc.kill()
+                                break
+                        else:
+                            if len(stderr_chunks) < max_stderr_bytes:
+                                stderr_chunks.extend(chunk[: max_stderr_bytes - len(stderr_chunks)])
+                            else:
+                                output_exceeded = True
+                                proc.kill()
+                                break
+                    if output_exceeded:
+                        break
+            finally:
+                sel.close()
+                proc.stdout.close()
+                proc.stderr.close()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
         duration_ms = round((time.perf_counter() - start) * 1000, 3)
 
-        if len(raw_out.encode("utf-8", errors="ignore")) > self.max_output_bytes:
+        if timed_out:
+            return PythonSandboxResult(
+                ok=False,
+                timed_out=True,
+                duration_ms=duration_ms,
+                error=f"Python sandbox timed out after {self.timeout_seconds}s.",
+            )
+
+        if output_exceeded or len(stdout_chunks) > max_wire_bytes:
             return PythonSandboxResult(
                 ok=False,
                 duration_ms=duration_ms,
                 error=f"Sandbox output exceeded {self.max_output_bytes} bytes limit.",
             )
+
+        raw_out = stdout_chunks.decode("utf-8", errors="replace")
+        raw_err = stderr_chunks.decode("utf-8", errors="replace")
 
         if not raw_out.strip():
             err_detail = raw_err.strip() or f"Sandbox process exited with code {proc.returncode}."
