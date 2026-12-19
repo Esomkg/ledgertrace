@@ -143,80 +143,86 @@ PAYROLL_TAX_SEED_ROWS: list[tuple[Any, ...]] = [
 
 
 def seed_filings_database(db_path: Path) -> dict[str, int]:
-    """Create or replace the DuckDB financial/tax filing ledger tables idempotently."""
+    """Create or replace the DuckDB financial/tax filing ledger tables atomically."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with duckdb.connect(str(db_path)) as conn:
-        conn.execute(
-            """
-            CREATE OR REPLACE TABLE form_990_filings (
-                ein VARCHAR PRIMARY KEY,
-                org_name VARCHAR NOT NULL,
-                fiscal_year INTEGER NOT NULL,
-                state VARCHAR NOT NULL,
-                ntee_code VARCHAR NOT NULL,
-                contributions_grants DOUBLE NOT NULL,
-                program_service_revenue DOUBLE NOT NULL,
-                investment_income DOUBLE NOT NULL,
-                other_revenue DOUBLE NOT NULL,
-                total_revenue DOUBLE NOT NULL,
-                program_expenses DOUBLE NOT NULL,
-                management_general_expenses DOUBLE NOT NULL,
-                fundraising_expenses DOUBLE NOT NULL,
-                total_expenses DOUBLE NOT NULL,
-                executive_compensation DOUBLE NOT NULL,
-                net_assets_boy DOUBLE NOT NULL,
-                other_changes_in_net_assets DOUBLE NOT NULL,
-                net_assets_eoy DOUBLE NOT NULL
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.execute(
+                """
+                CREATE OR REPLACE TABLE form_990_filings (
+                    ein VARCHAR PRIMARY KEY,
+                    org_name VARCHAR NOT NULL,
+                    fiscal_year INTEGER NOT NULL,
+                    state VARCHAR NOT NULL,
+                    ntee_code VARCHAR NOT NULL,
+                    contributions_grants DOUBLE NOT NULL,
+                    program_service_revenue DOUBLE NOT NULL,
+                    investment_income DOUBLE NOT NULL,
+                    other_revenue DOUBLE NOT NULL,
+                    total_revenue DOUBLE NOT NULL,
+                    program_expenses DOUBLE NOT NULL,
+                    management_general_expenses DOUBLE NOT NULL,
+                    fundraising_expenses DOUBLE NOT NULL,
+                    total_expenses DOUBLE NOT NULL,
+                    executive_compensation DOUBLE NOT NULL,
+                    net_assets_boy DOUBLE NOT NULL,
+                    other_changes_in_net_assets DOUBLE NOT NULL,
+                    net_assets_eoy DOUBLE NOT NULL
+                )
+                """
             )
-            """
-        )
-        conn.executemany(
-            """
-            INSERT INTO form_990_filings VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            conn.executemany(
+                """
+                INSERT INTO form_990_filings VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                FORM_990_SEED_ROWS,
             )
-            """,
-            FORM_990_SEED_ROWS,
-        )
 
-        conn.execute(
-            """
-            CREATE OR REPLACE TABLE federal_grants (
-                grant_id VARCHAR PRIMARY KEY,
-                ein VARCHAR NOT NULL,
-                fiscal_year INTEGER NOT NULL,
-                agency VARCHAR NOT NULL,
-                program_title VARCHAR NOT NULL,
-                awarded_amount DOUBLE NOT NULL,
-                disbursed_amount DOUBLE NOT NULL,
-                status VARCHAR NOT NULL
+            conn.execute(
+                """
+                CREATE OR REPLACE TABLE federal_grants (
+                    grant_id VARCHAR PRIMARY KEY,
+                    ein VARCHAR NOT NULL,
+                    fiscal_year INTEGER NOT NULL,
+                    agency VARCHAR NOT NULL,
+                    program_title VARCHAR NOT NULL,
+                    awarded_amount DOUBLE NOT NULL,
+                    disbursed_amount DOUBLE NOT NULL,
+                    status VARCHAR NOT NULL
+                )
+                """
             )
-            """
-        )
-        conn.executemany(
-            "INSERT INTO federal_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            FEDERAL_GRANTS_SEED_ROWS,
-        )
+            conn.executemany(
+                "INSERT INTO federal_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                FEDERAL_GRANTS_SEED_ROWS,
+            )
 
-        conn.execute(
-            """
-            CREATE OR REPLACE TABLE payroll_tax_filings (
-                ein VARCHAR NOT NULL,
-                fiscal_year INTEGER NOT NULL,
-                quarter VARCHAR NOT NULL,
-                gross_wages DOUBLE NOT NULL,
-                federal_withholding DOUBLE NOT NULL,
-                fica_employee DOUBLE NOT NULL,
-                fica_employer DOUBLE NOT NULL,
-                total_remitted DOUBLE NOT NULL,
-                PRIMARY KEY (ein, fiscal_year, quarter)
+            conn.execute(
+                """
+                CREATE OR REPLACE TABLE payroll_tax_filings (
+                    ein VARCHAR NOT NULL,
+                    fiscal_year INTEGER NOT NULL,
+                    quarter VARCHAR NOT NULL,
+                    gross_wages DOUBLE NOT NULL,
+                    federal_withholding DOUBLE NOT NULL,
+                    fica_employee DOUBLE NOT NULL,
+                    fica_employer DOUBLE NOT NULL,
+                    total_remitted DOUBLE NOT NULL,
+                    PRIMARY KEY (ein, fiscal_year, quarter)
+                )
+                """
             )
-            """
-        )
-        conn.executemany(
-            "INSERT INTO payroll_tax_filings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            PAYROLL_TAX_SEED_ROWS,
-        )
+            conn.executemany(
+                "INSERT INTO payroll_tax_filings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                PAYROLL_TAX_SEED_ROWS,
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     return {
         "form_990_filings": len(FORM_990_SEED_ROWS),
