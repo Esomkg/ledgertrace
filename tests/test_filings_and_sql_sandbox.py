@@ -81,3 +81,20 @@ def test_sql_sandbox_allows_keywords_inside_string_literals(seeded_db: Path) -> 
     assert res.ok is True
     assert res.row_count == 1
     assert res.rows[0]["note"] == "DROP TABLE safe_string"
+
+
+def test_sql_sandbox_preserves_duplicate_column_names(seeded_db: Path) -> None:
+    sbx = SqlSandbox(seeded_db)
+    res = sbx.execute(
+        """
+        SELECT f.ein, g.ein, f.org_name
+        FROM form_990_filings f
+        JOIN federal_grants g ON f.ein = g.ein
+        WHERE f.ein = '13-1624100'
+        LIMIT 1
+        """
+    )
+    assert res.ok is True
+    assert res.columns == ["ein", "ein_2", "org_name"]
+    assert res.rows[0]["ein"] == "13-1624100"
+    assert res.rows[0]["ein_2"] == "13-1624100"

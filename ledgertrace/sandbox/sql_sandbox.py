@@ -166,6 +166,24 @@ def validate_read_only_sql(sql: str) -> str | None:
     return None
 
 
+def _deduplicate_columns(raw_columns: list[str]) -> list[str]:
+    """Ensure duplicate SQL output column names receive deterministic unique suffixes."""
+    seen: set[str] = set()
+    unique: list[str] = []
+    for name in raw_columns:
+        if name not in seen:
+            seen.add(name)
+            unique.append(name)
+            continue
+        suffix = 2
+        while f"{name}_{suffix}" in seen:
+            suffix += 1
+        candidate = f"{name}_{suffix}"
+        seen.add(candidate)
+        unique.append(candidate)
+    return unique
+
+
 class SqlSandbox:
     """Executes read-only analytical SQL queries against a DuckDB database safely."""
 
@@ -220,7 +238,7 @@ class SqlSandbox:
             timer.start()
             try:
                 cursor = conn.execute(sql)
-                columns = [desc[0] for desc in (cursor.description or [])]
+                columns = _deduplicate_columns([desc[0] for desc in (cursor.description or [])])
                 fetched = cursor.fetchmany(self.max_rows + 1)
             finally:
                 timer.cancel()
