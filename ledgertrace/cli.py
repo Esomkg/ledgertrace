@@ -43,14 +43,17 @@ def seed(
 def sql(
     query: Annotated[str, typer.Argument(help="Read-only SELECT/WITH SQL query to run.")],
     db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
-    max_rows: Annotated[int, typer.Option("--max-rows")] = 50,
+    max_rows: Annotated[
+        int | None, typer.Option("--max-rows", help="Override LEDGERTRACE_SQL_MAX_ROWS.")
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Execute a read-only SQL query inside the DuckDB SQL sandbox."""
     settings = LedgerTraceSettings(ledger_db_path=db_path) if db_path else LedgerTraceSettings()
+    effective_max_rows = max_rows if max_rows is not None else settings.sql_max_rows
     sandbox = SqlSandbox(
         settings.resolved_db_path(),
-        max_rows=max_rows,
+        max_rows=effective_max_rows,
         timeout_seconds=settings.sql_timeout_seconds,
     )
     res = sandbox.execute(query)

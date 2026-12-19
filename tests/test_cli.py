@@ -56,3 +56,24 @@ def test_cli_seed_sql_py_verify_end_to_end(tmp_path: Path) -> None:
     verify_payload = json.loads(verify_res.stdout)
     assert verify_payload["hitl_required"] is True
     assert verify_payload["failed_checks"] == 2
+
+
+def test_cli_sql_respects_env_sql_max_rows(tmp_path: Path) -> None:
+    db = tmp_path / "cli_env.duckdb"
+    assert runner.invoke(app, ["seed", "--db-path", str(db)]).exit_code == 0
+
+    sql_res = runner.invoke(
+        app,
+        [
+            "sql",
+            "SELECT ein FROM form_990_filings ORDER BY ein",
+            "--db-path",
+            str(db),
+            "--json",
+        ],
+        env={"LEDGERTRACE_SQL_MAX_ROWS": "1"},
+    )
+    assert sql_res.exit_code == 0
+    payload = json.loads(sql_res.stdout)
+    assert payload["row_count"] == 1
+    assert payload["truncated"] is True
