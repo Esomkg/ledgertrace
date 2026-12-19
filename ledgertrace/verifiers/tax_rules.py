@@ -113,10 +113,11 @@ def verify_functional_expenses(filing: dict[str, Any]) -> list[VerificationFindi
     ]
 
     if actual_total > 0:
-        overhead_ratio = ((mgmt + fund) / actual_total).quantize(
+        exact_overhead_ratio = (mgmt + fund) / actual_total
+        overhead_ok = (mgmt + fund) <= OVERHEAD_RATIO_LIMIT * actual_total
+        overhead_display = exact_overhead_ratio.quantize(
             Decimal("0.0001"), rounding=ROUND_HALF_UP
         )
-        overhead_ok = overhead_ratio <= OVERHEAD_RATIO_LIMIT
         findings.append(
             VerificationFinding(
                 rule_id="IRS_990_OVERHEAD_RATIO",
@@ -127,12 +128,12 @@ def verify_functional_expenses(filing: dict[str, Any]) -> list[VerificationFindi
                 passed=overhead_ok,
                 severity="PASS" if overhead_ok else "MEDIUM",
                 expected_value=float(OVERHEAD_RATIO_LIMIT),
-                actual_value=float(overhead_ratio),
-                variance=float(overhead_ratio - OVERHEAD_RATIO_LIMIT),
+                actual_value=float(exact_overhead_ratio),
+                variance=float(exact_overhead_ratio - OVERHEAD_RATIO_LIMIT),
                 message=(
-                    f"Overhead ratio is {overhead_ratio:.2%}, within 35.00% threshold."
+                    f"Overhead ratio is {overhead_display:.2%}, within 35.00% threshold."
                     if overhead_ok
-                    else f"Overhead ratio is {overhead_ratio:.2%}, exceeding 35.00% threshold."
+                    else f"Overhead ratio is {exact_overhead_ratio:.4%}, exceeding 35.00% threshold."
                 ),
                 requires_hitl=False,
             )
@@ -145,12 +146,9 @@ def verify_executive_compensation_ratio(filing: dict[str, Any]) -> VerificationF
     """Flag excessive executive compensation exceeding 15% of total expenses."""
     exec_comp = _d(filing["executive_compensation"])
     total_exp = _d(filing["total_expenses"])
-    ratio = (
-        (exec_comp / total_exp).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-        if total_exp > 0
-        else Decimal("0.0000")
-    )
-    passed = ratio <= EXEC_COMP_RATIO_LIMIT
+    exact_ratio = exec_comp / total_exp if total_exp > 0 else Decimal("0")
+    passed = exec_comp <= EXEC_COMP_RATIO_LIMIT * total_exp if total_exp > 0 else True
+    display_ratio = exact_ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
     return VerificationFinding(
         rule_id="IRS_990_EXEC_COMP_RATIO",
@@ -161,12 +159,12 @@ def verify_executive_compensation_ratio(filing: dict[str, Any]) -> VerificationF
         passed=passed,
         severity="PASS" if passed else "HIGH",
         expected_value=float(EXEC_COMP_RATIO_LIMIT),
-        actual_value=float(ratio),
-        variance=float(ratio - EXEC_COMP_RATIO_LIMIT),
+        actual_value=float(exact_ratio),
+        variance=float(exact_ratio - EXEC_COMP_RATIO_LIMIT),
         message=(
-            f"Executive compensation ratio is {ratio:.2%}, within 15.00% threshold."
+            f"Executive compensation ratio is {display_ratio:.2%}, within 15.00% threshold."
             if passed
-            else f"Executive compensation ratio is {ratio:.2%} (${exec_comp:,.2f} / ${total_exp:,.2f}), exceeding 15.00% threshold."
+            else f"Executive compensation ratio is {exact_ratio:.4%} (${exec_comp:,.2f} / ${total_exp:,.2f}), exceeding 15.00% threshold."
         ),
         requires_hitl=not passed,
     )

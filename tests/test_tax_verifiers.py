@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from ledgertrace.data.filings import seed_filings_database
-from ledgertrace.verifiers.tax_rules import run_deterministic_audit
+from ledgertrace.verifiers.tax_rules import (
+    run_deterministic_audit,
+    verify_executive_compensation_ratio,
+    verify_functional_expenses,
+)
 
 
 @pytest.fixture()
@@ -62,3 +66,24 @@ def test_gulf_coast_catches_exec_comp_overhead_and_payroll_underremittance(seede
 def test_unknown_ein_raises_value_error(seeded_db: Path) -> None:
     with pytest.raises(ValueError, match="No Form 990 filing found"):
         run_deterministic_audit(seeded_db, ein="99-9999999")
+
+
+def test_ratio_checks_do_not_round_away_small_threshold_breaches() -> None:
+    filing = {
+        "ein": "11-1111111",
+        "org_name": "Boundary Test Org",
+        "fiscal_year": 2024,
+        "program_expenses": 649_960.00,
+        "management_general_expenses": 250_040.00,
+        "fundraising_expenses": 100_000.00,
+        "total_expenses": 1_000_000.00,  # overhead = 35.004%
+        "executive_compensation": 150_040.00,  # exec comp = 15.004%
+    }
+    exec_finding = verify_executive_compensation_ratio(filing)
+    assert exec_finding.passed is False
+    assert exec_finding.severity == "HIGH"
+    assert exec_finding.requires_hitl is True
+
+    exp_findings = {f.rule_id: f for f in verify_functional_expenses(filing)}
+    assert exp_findings["IRS_990_OVERHEAD_RATIO"].passed is False
+    assert exp_findings["IRS_990_OVERHEAD_RATIO"].severity == "MEDIUM"
