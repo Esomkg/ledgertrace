@@ -125,6 +125,26 @@ def test_gate_fails_when_python_payroll_gap_is_wrong(seeded_db: Path) -> None:
     assert any("avg_math_accuracy" in f for f in report.gate_failures)
 
 
+def test_mixed_year_ledger_reconciles_python_output_against_fetched_sql_rows(
+    seeded_db: Path,
+) -> None:
+    import duckdb
+
+    # Add a historical 2023 payroll under-remittance for clean 2024 org 13-1624100
+    with duckdb.connect(str(seeded_db)) as conn:
+        conn.execute(
+            """
+            INSERT INTO payroll_tax_filings VALUES
+            ('13-1624100', 2023, 'Q4', 1000000.00, 180000.00, 76500.00, 76500.00, 300000.00)
+            """
+        )
+
+    cases = [c for c in default_benchmark_suite() if c.case_id == "golden-clean-civic-health"]
+    report = TrajectoryEvalRunner(db_path=seeded_db, cases=cases).run()
+    assert report.passed is True
+    assert report.avg_math_accuracy == 1.0
+
+
 def test_gate_fails_when_auto_approve_hitl_case_completes_without_pause(seeded_db: Path) -> None:
     class SkipHitlGraph(AuditGraph):
         def _run_hitl_gate(self, state):  # type: ignore[override]
