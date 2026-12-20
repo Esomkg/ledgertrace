@@ -151,7 +151,7 @@ def _load_s3_spans(
                     continue
                 body = client.get_object(Bucket=settings.trace_s3_bucket, Key=key)["Body"].read()
                 text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else str(body)
-                for line in text.splitlines():
+                for line in text.split("\n"):
                     stripped = line.strip()
                     if stripped:
                         records.append(SpanRecord.model_validate_json(stripped))
