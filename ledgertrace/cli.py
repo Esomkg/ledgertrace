@@ -14,6 +14,8 @@ from ledgertrace.agents.checkpoints import SqliteCheckpointStore
 from ledgertrace.agents.graph import AuditGraph
 from ledgertrace.config import LedgerTraceSettings
 from ledgertrace.data.filings import seed_filings_database
+from ledgertrace.evals.metrics import EvalGateThresholds
+from ledgertrace.evals.runner import TrajectoryEvalRunner, render_eval_card_markdown
 from ledgertrace.replay.cassette import CassetteRecorder, TraceCassette
 from ledgertrace.sandbox.python_sandbox import PythonSandbox
 from ledgertrace.sandbox.sql_sandbox import SqlSandbox
@@ -370,6 +372,72 @@ def replay(
         f"Digest: {equivalence['cassette_sha256'][:12]}"
     )
     if not equivalence["exact_match"]:
+        raise typer.Exit(code=1)
+
+
+@app.command("eval")
+def run_eval(
+    db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
+    seed_db: Annotated[
+        bool,
+        typer.Option("--seed", help="Seed the DuckDB ledger before running the benchmark suite."),
+    ] = False,
+    output_json: Annotated[
+        Path | None,
+        typer.Option("--output-json", help="Write full EvalSuiteReport JSON to this path."),
+    ] = None,
+    output_card: Annotated[
+        Path | None,
+        typer.Option("--output-card", help="Write Markdown Trajectory Eval Card to this path."),
+    ] = None,
+    min_tool_f1: Annotated[float, typer.Option("--min-tool-f1")] = 0.95,
+    max_avg_cost_usd: Annotated[float, typer.Option("--max-avg-cost-usd")] = 0.05,
+    max_total_tokens: Annotated[int, typer.Option("--max-total-tokens")] = 50_000,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON EvalSuiteReport.")] = False,
+) -> None:
+    """Run the golden + red-team trajectory eval benchmark and enforce CI PR gate thresholds."""
+    settings = _build_settings(db_path=db_path)
+    target_db = settings.resolved_db_path()
+    if seed_db:
+        seed_filings_database(target_db)
+    elif not target_db.exists():
+        raise typer.BadParameter(
+            f"DuckDB ledger not found at '{target_db}'. Run `ledgertrace seed` or pass `--seed`."
+        )
+
+    thresholds = EvalGateThresholds(
+        min_tool_f1=min_tool_f1,
+        max_avg_cost_usd=max_avg_cost_usd,
+        max_total_tokens=max_total_tokens,
+    )
+    runner = TrajectoryEvalRunner(db_path=target_db, thresholds=thresholds)
+    report = runner.run()
+
+    if output_json is not None:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    if output_card is not None:
+        output_card.parent.mkdir(parents=True, exist_ok=True)
+        output_card.write_text(render_eval_card_markdown(report), encoding="utf-8")
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        if not report.passed:
+            raise typer.Exit(code=1)
+        return
+
+    style = "green" if report.passed else "red"
+    console.print(
+        f"[{style}]Trajectory Eval Gate: {'PASS' if report.passed else 'FAIL'}[/{style}] | "
+        f"Cases: {report.passed_cases}/{report.total_cases} | "
+        f"Tool F1: {report.avg_tool_f1:.4f} | "
+        f"Math: {report.avg_math_accuracy:.4f} | "
+        f"Safety: {report.safety_pass_rate:.2%} | "
+        f"Avg Cost: ${report.avg_cost_usd:.6f}"
+    )
+    if report.gate_failures:
+        for failure in report.gate_failures:
+            console.print(f"  [red]- {failure}[/red]")
         raise typer.Exit(code=1)
 
 
