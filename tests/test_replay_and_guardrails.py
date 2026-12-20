@@ -278,3 +278,35 @@ def test_redacted_report_replays_with_exact_match(
     assert "auditor@treasury.gov" not in (replayed.final_report or "")
     assert "[REDACTED_EMAIL]" in (replayed.final_report or "")
 
+
+def test_failed_missing_filing_replays_exact_error_and_rejects_exhausted_mismatch(
+    env_paths: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    db_path, cp_path = env_paths
+    cassette_path = tmp_path / "missing_ein.cassette.json"
+    store = SqliteCheckpointStore(cp_path)
+    recorder = CassetteRecorder()
+
+    graph = AuditGraph(db_path=db_path, checkpoint_store=store, recorder=recorder)
+    failed = graph.start_run(ein="99-9999999")
+    assert failed.status == "FAILED"
+    cassette = recorder.finalize(failed, provider_name=graph.llm.provider_name)
+    cassette.save(cassette_path)
+
+    # Full recorded failure replays the exact ValueError (not ReplayMismatchError)
+    replayed, eq = AuditGraph.replay_cassette(cassette_path, checkpoint_store=store)
+    assert eq["exact_match"] is True
+    assert eq["error_match"] is True
+    assert replayed.error == failed.error
+
+    # A truncated cassette that exhausts before verifier must NOT pass exact_match
+    truncated_path = tmp_path / "truncated_missing_ein.cassette.json"
+    truncated = cassette.model_copy(update={"entries": cassette.entries[:-1]})
+    truncated.save(truncated_path)
+    replayed_trunc, eq_trunc = AuditGraph.replay_cassette(truncated_path, checkpoint_store=store)
+    assert replayed_trunc.status == "FAILED"
+    assert eq_trunc["exact_match"] is False
+    assert eq_trunc["error_match"] is False
+
+

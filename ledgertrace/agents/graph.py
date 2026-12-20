@@ -420,7 +420,18 @@ class AuditGraph:
         if self.replayer is not None:
             report = self.replayer.replay_verifier(ein=state.ein)
         else:
-            report = run_deterministic_audit(self.db_path, ein=state.ein)
+            try:
+                report = run_deterministic_audit(self.db_path, ein=state.ein)
+            except ValueError as exc:
+                if self.recorder is not None:
+                    self.recorder.record(
+                        kind="tool",
+                        node="verifier",
+                        operation="deterministic_tax_verifier",
+                        input_payload={"ein": state.ein},
+                        output_payload={"__error__": str(exc)},
+                    )
+                raise
         duration_ms = round((time.perf_counter() - start) * 1000, 3)
         if self.recorder is not None:
             self.recorder.record(

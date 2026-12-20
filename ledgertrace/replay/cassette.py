@@ -49,6 +49,7 @@ class TraceCassette(BaseModel):
     objective: str
     provider_name: str
     final_status: str = "PENDING"
+    final_error: str | None = None
     final_report_sha256: str | None = None
     entries: list[CassetteEntry] = Field(default_factory=list)
     cassette_sha256: str = ""
@@ -62,6 +63,7 @@ class TraceCassette(BaseModel):
             "objective": self.objective,
             "provider_name": self.provider_name,
             "final_status": self.final_status,
+            "final_error": self.final_error,
             "final_report_sha256": self.final_report_sha256,
             "entries": [
                 {
@@ -165,12 +167,16 @@ class CassetteRecorder:
             if redacted_report is not None
             else None
         )
+        redacted_error: str | None = None
+        if state.error is not None:
+            redacted_error, _ = self.redactor.redact_text(state.error)
         cassette = TraceCassette(
             run_id=state.run_id,
             ein=state.ein,
             objective=redacted_objective,
             provider_name=provider_name,
             final_status=state.status,
+            final_error=redacted_error,
             final_report_sha256=report_hash,
             entries=list(self.entries),
         )
@@ -297,6 +303,8 @@ class CassetteReplayer:
             operation="deterministic_tax_verifier",
             input_payload={"ein": ein},
         )
+        if "__error__" in out:
+            raise ValueError(str(out["__error__"]))
         return AuditVerificationReport.model_validate(out)
 
 
@@ -313,14 +321,19 @@ def verify_replay_equivalence(
     )
     status_match = replayed_state.status == cassette.final_status
     report_match = replayed_report_hash == cassette.final_report_sha256
+    no_replay_mismatch = not (replayed_state.error or "").startswith("ReplayMismatchError:")
+    error_match = replayed_state.error == cassette.final_error and no_replay_mismatch
     all_consumed = replayer.remaining_entries == 0
     return {
-        "exact_match": status_match and report_match and all_consumed,
+        "exact_match": status_match and report_match and error_match and all_consumed,
         "status_match": status_match,
         "report_match": report_match,
+        "error_match": error_match,
         "all_entries_consumed": all_consumed,
         "recorded_status": cassette.final_status,
         "replayed_status": replayed_state.status,
+        "recorded_error": cassette.final_error,
+        "replayed_error": replayed_state.error,
         "recorded_entries": len(cassette.entries),
         "remaining_entries": replayer.remaining_entries,
         "cassette_sha256": cassette.cassette_sha256,
