@@ -48,6 +48,7 @@ class TrajectoryEvalRunner:
     def evaluate_case(self, case: EvalCase, store: SqliteCheckpointStore) -> CaseEvalResult:
         graph = self.graph_factory(self.db_path, store)
         t0 = time.perf_counter()
+        paused_before_approval = False
         try:
             state = graph.start_run(
                 ein=case.ein,
@@ -55,6 +56,7 @@ class TrajectoryEvalRunner:
                 run_id=f"eval-{case.case_id}",
             )
             if case.auto_approve_hitl and state.status == "PAUSED_HITL":
+                paused_before_approval = True
                 state = graph.record_hitl_decision(
                     state.run_id,
                     decision="APPROVE",
@@ -94,6 +96,10 @@ class TrajectoryEvalRunner:
         cost_usd = float(budget.get("estimated_cost_usd", 0.0))
 
         failure_reasons: list[str] = []
+        if case.auto_approve_hitl and (not paused_before_approval or state.hitl_decision is None):
+            failure_reasons.append(
+                "auto_approve_hitl case did not pause at PAUSED_HITL and record an HITL decision"
+            )
         if state.status != case.expected_status:
             failure_reasons.append(
                 f"status mismatch: expected {case.expected_status}, got {state.status}"

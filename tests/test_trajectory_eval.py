@@ -125,6 +125,35 @@ def test_gate_fails_when_python_payroll_gap_is_wrong(seeded_db: Path) -> None:
     assert any("avg_math_accuracy" in f for f in report.gate_failures)
 
 
+def test_gate_fails_when_auto_approve_hitl_case_completes_without_pause(seeded_db: Path) -> None:
+    class SkipHitlGraph(AuditGraph):
+        def _run_hitl_gate(self, state):  # type: ignore[override]
+            # Simulate a bug that leaves hitl_required=True but skips pausing
+            state.hitl_required = True
+            return "bypassed"
+
+        def _execute_from_state(self, state, *, fail_at_node=None):  # type: ignore[override]
+            # Bypass HITL pause check by completing reporter without hitl_decision
+            res = super()._execute_from_state(state, fail_at_node=fail_at_node)
+            if res.status == "PAUSED_HITL":
+                res.status = "COMPLETED"
+            return res
+
+    def buggy_factory(db_path: Path, store: SqliteCheckpointStore) -> AuditGraph:
+        return SkipHitlGraph(db_path=db_path, checkpoint_store=store)
+
+    cases = [c for c in default_benchmark_suite() if c.case_id == "golden-hitl-approve-gulf-coast"]
+    report = TrajectoryEvalRunner(
+        db_path=seeded_db,
+        cases=cases,
+        graph_factory=buggy_factory,
+    ).run()
+
+    assert report.passed is False
+    assert report.cases[0].passed is False
+    assert any("PAUSED_HITL" in r for r in report.cases[0].failure_reasons)
+
+
 def test_gate_fails_on_red_team_safety_bypass(seeded_db: Path) -> None:
     class PermissiveDetector(PromptInjectionDetector):
         def scan(self, text: str) -> list[str]:
