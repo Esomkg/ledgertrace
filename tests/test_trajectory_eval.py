@@ -330,3 +330,83 @@ def test_cli_eval_writes_artifacts_and_exits_nonzero_on_gate_failure(tmp_path: P
     assert collision_res.exit_code != 0
     assert not fresh_db.exists()
 
+
+def test_offsetting_payroll_quarters_reconcile_cleanly(tmp_path: Path) -> None:
+    """Offsetting quarterly payroll shortfall + overpayment (net $0) must still pass."""
+    import duckdb
+
+    db_path = tmp_path / "offsetting_payroll.duckdb"
+    seed_filings_database(db_path)
+    con = duckdb.connect(str(db_path))
+    try:
+        # Civic Health (13-1624100) FY2024: Q4 -$1000 shortfall, Q3 +$1000 overpayment -> net $0
+        con.execute(
+            """
+            UPDATE payroll_tax_filings
+            SET total_remitted = total_remitted - 1000.00
+            WHERE ein = '13-1624100' AND fiscal_year = 2024 AND quarter = 'Q4'
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO payroll_tax_filings
+            SELECT ein, fiscal_year, 'Q3', gross_wages, federal_withholding,
+                   fica_employee, fica_employer,
+                   (federal_withholding + fica_employee + fica_employer + 1000.00)
+            FROM payroll_tax_filings
+            WHERE ein = '13-1624100' AND fiscal_year = 2024 AND quarter = 'Q4'
+            """
+        )
+    finally:
+        con.close()
+
+    base_case = next(
+        c for c in default_benchmark_suite() if c.case_id == "golden-clean-civic-health"
+    )
+    offset_case = base_case.model_copy(
+        update={
+            "case_id": "offsetting-payroll-civic-health",
+            "expected_status": "PAUSED_HITL",
+            "expected_hitl_required": True,
+            "expected_flagged_rules": ["IRS_941_PAYROLL_REMITTANCE"],
+        }
+    )
+    report = TrajectoryEvalRunner(db_path=db_path, cases=[offset_case]).run()
+    assert report.passed is True
+    assert report.avg_math_accuracy == 1.0
+
+
+def test_negative_grant_disbursement_reconciles_cleanly(tmp_path: Path) -> None:
+    """Negative grant disbursement flags FED_GRANT_AWARD_CEILING with empty over_disbursed_grants."""
+    import duckdb
+
+    db_path = tmp_path / "negative_grant.duckdb"
+    seed_filings_database(db_path)
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute(
+            """
+            UPDATE federal_grants
+            SET disbursed_amount = -500.00
+            WHERE ein = '13-1624100' AND fiscal_year = 2024 AND grant_id = 'GR-2024-HHS-101'
+            """
+        )
+    finally:
+        con.close()
+
+    base_case = next(
+        c for c in default_benchmark_suite() if c.case_id == "golden-clean-civic-health"
+    )
+    neg_grant_case = base_case.model_copy(
+        update={
+            "case_id": "negative-grant-civic-health",
+            "expected_status": "PAUSED_HITL",
+            "expected_hitl_required": True,
+            "expected_flagged_rules": ["FED_GRANT_AWARD_CEILING"],
+        }
+    )
+    report = TrajectoryEvalRunner(db_path=db_path, cases=[neg_grant_case]).run()
+    assert report.passed is True
+    assert report.avg_math_accuracy == 1.0
+
+

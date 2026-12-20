@@ -146,11 +146,17 @@ def compute_math_reconciliation_score(case: EvalCase, state: AuditState) -> floa
         net_finding = next(
             (f for f in findings if f.rule_id == "IRS_990_NET_ASSETS_ROLLFORWARD"), None
         )
+        grant_ceiling_findings = [
+            f for f in findings if f.rule_id == "FED_GRANT_AWARD_CEILING"
+        ]
         payroll_findings = [f for f in findings if f.rule_id == "IRS_941_PAYROLL_REMITTANCE"]
-        grant_over_flagged = any(
-            f.rule_id == "FED_GRANT_AWARD_CEILING" and not f.passed for f in findings
+        verifier_over_grant_count = sum(
+            1 for f in grant_ceiling_findings if not f.passed and f.variance > 0
         )
-        payroll_flagged = any(not f.passed for f in payroll_findings)
+        verifier_neg_grant_count = sum(
+            1 for f in grant_ceiling_findings if not f.passed and f.actual_value < 0
+        )
+        verifier_flagged_payroll_count = sum(1 for f in payroll_findings if not f.passed)
 
         if len(state.sql_results) >= 3 and all(r.ok for r in state.sql_results[:3]):
             filings_rows = state.sql_results[0].rows
@@ -179,24 +185,32 @@ def compute_math_reconciliation_score(case: EvalCase, state: AuditState) -> floa
                 for g in grants_rows
                 if Decimal(str(g["disbursed_amount"])) > Decimal(str(g["awarded_amount"]))
             ]
-            expected_payroll_gap = float(
-                sum(
-                    (
-                        Decimal(str(p["total_remitted"]))
-                        - (
-                            Decimal(str(p["federal_withholding"]))
-                            + Decimal(str(p["fica_employee"]))
-                            + Decimal(str(p["fica_employer"]))
-                        )
-                        for p in payroll_rows
-                    ),
-                    Decimal("0"),
-                )
+            neg_grant_count = sum(
+                1 for g in grants_rows if Decimal(str(g["disbursed_amount"])) < Decimal("0")
             )
+            row_payroll_gaps = [
+                Decimal(str(p["total_remitted"]))
+                - (
+                    Decimal(str(p["federal_withholding"]))
+                    + Decimal(str(p["fica_employee"]))
+                    + Decimal(str(p["fica_employer"]))
+                )
+                for p in payroll_rows
+            ]
+            expected_payroll_gap = float(sum(row_payroll_gaps, Decimal("0")))
+            flagged_payroll_rows = sum(
+                1 for gap in row_payroll_gaps if abs(gap) > Decimal("0.01")
+            )
+
             # Ensure planner SQL did not omit verifier-flagged grant/payroll anomalies
-            grant_coverage_ok = (not grant_over_flagged) or bool(expected_over_grants)
-            payroll_coverage_ok = len(payroll_rows) >= len(payroll_findings) and (
-                (not payroll_flagged) or abs(expected_payroll_gap) > 0.01
+            grant_coverage_ok = (
+                len(grants_rows) >= len(grant_ceiling_findings)
+                and len(expected_over_grants) >= verifier_over_grant_count
+                and neg_grant_count >= verifier_neg_grant_count
+            )
+            payroll_coverage_ok = (
+                len(payroll_rows) >= len(payroll_findings)
+                and flagged_payroll_rows >= verifier_flagged_payroll_count
             )
             payroll_matches = (
                 payroll_coverage_ok
@@ -219,8 +233,8 @@ def compute_math_reconciliation_score(case: EvalCase, state: AuditState) -> floa
                 isinstance(payroll_gap, (int, float))
                 and abs(float(payroll_gap) - expected_payroll_gap) <= 0.01
             )
-            grants_match = (
-                isinstance(over_grants, list) and bool(over_grants) == grant_over_flagged
+            grants_match = isinstance(over_grants, list) and bool(over_grants) == (
+                verifier_over_grant_count > 0
             )
 
         if net_matches and payroll_matches and grants_match:
