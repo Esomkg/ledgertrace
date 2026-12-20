@@ -11,7 +11,12 @@ from ledgertrace.config import LedgerTraceSettings
 from ledgertrace.evals.runner import TrajectoryEvalRunner
 from ledgertrace.observability.clustering import cluster_failures, extract_failures_from_states
 from ledgertrace.observability.tracing import AuditTracer
-from ledgertrace.serving.app import app, build_checkpoint_store, ensure_seeded_ledger
+from ledgertrace.serving.app import (
+    _archive_run_traces_to_s3,
+    app,
+    build_checkpoint_store,
+    ensure_seeded_ledger,
+)
 
 _mangum_handler = Mangum(app, lifespan="off")
 
@@ -20,6 +25,7 @@ def dispatch_step_functions_task(
     event: dict[str, Any],
     *,
     settings: LedgerTraceSettings | None = None,
+    s3_client: Any | None = None,
 ) -> dict[str, Any]:
     """Execute a structured Step Functions orchestration task."""
     cfg = settings or LedgerTraceSettings()
@@ -28,14 +34,15 @@ def dispatch_step_functions_task(
     task = str(event.get("ledgertrace_task", "")).strip()
 
     if task == "start_audit":
-        run_id = event.get("run_id")
-        if run_id is not None and store.load(str(run_id)) is not None:
+        raw_run_id = event.get("run_id")
+        run_id = str(raw_run_id).strip() or None if raw_run_id is not None else None
+        if run_id is not None and store.load(run_id) is not None:
             raise ValueError(f"Audit run '{run_id}' already exists.")
         tracer = AuditTracer(
             trace_dir=cfg.resolved_trace_dir(),
             environment=cfg.environment,
             emit_emf_to_stdout=(cfg.checkpoint_backend == "dynamodb"),
-            retain_in_memory=False,
+            retain_in_memory=bool(cfg.trace_s3_bucket),
         )
         try:
             graph = AuditGraph(db_path=db_path, checkpoint_store=store, tracer=tracer)
@@ -47,7 +54,14 @@ def dispatch_step_functions_task(
                         "Full IRS Form 990, federal grant, and payroll tax compliance audit",
                     )
                 ),
-                run_id=event.get("run_id"),
+                run_id=run_id,
+            )
+            _archive_run_traces_to_s3(
+                cfg,
+                run_id=state.run_id,
+                trace_id=state.trace_id,
+                spans=tracer.exported_spans(),
+                s3_client=s3_client,
             )
             return state.model_dump()
         finally:
@@ -58,11 +72,18 @@ def dispatch_step_functions_task(
             trace_dir=cfg.resolved_trace_dir(),
             environment=cfg.environment,
             emit_emf_to_stdout=(cfg.checkpoint_backend == "dynamodb"),
-            retain_in_memory=False,
+            retain_in_memory=bool(cfg.trace_s3_bucket),
         )
         try:
             graph = AuditGraph(db_path=db_path, checkpoint_store=store, tracer=tracer)
             state = graph.resume_run(str(event["run_id"]))
+            _archive_run_traces_to_s3(
+                cfg,
+                run_id=state.run_id,
+                trace_id=state.trace_id,
+                spans=tracer.exported_spans(),
+                s3_client=s3_client,
+            )
             return state.model_dump()
         finally:
             tracer.shutdown()
