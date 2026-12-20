@@ -1,0 +1,17 @@
+FROM public.ecr.aws/lambda/python:3.12
+
+WORKDIR ${LAMBDA_TASK_ROOT}
+
+COPY pyproject.toml README.md ./
+COPY ledgertrace ./ledgertrace
+
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir . && \
+    python -c "from pathlib import Path; from ledgertrace.data.filings import seed_filings_database; seed_filings_database(Path('/var/task/filings.duckdb'))"
+
+ENV LEDGERTRACE_DATA_DIR=/tmp/ledgertrace
+ENV LEDGERTRACE_LEDGER_DB_PATH=/var/task/filings.duckdb
+ENV LEDGERTRACE_TRACE_DIR=/tmp/ledgertrace/traces
+ENV LEDGERTRACE_CHECKPOINT_BACKEND=dynamodb
+
+CMD ["ledgertrace.serving.lambda_handler.handler"]

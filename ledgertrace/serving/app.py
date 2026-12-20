@@ -1,0 +1,274 @@
+"""FastAPI control plane for stateful multi-agent audits, HITL approvals, traces, and triage."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from ledgertrace.agents.checkpoints import CheckpointStore, SqliteCheckpointStore
+from ledgertrace.agents.dynamo_checkpoints import DynamoDbCheckpointStore
+from ledgertrace.agents.graph import AuditGraph
+from ledgertrace.agents.state import AuditState
+from ledgertrace.config import LedgerTraceSettings
+from ledgertrace.data.filings import seed_filings_database
+from ledgertrace.evals.metrics import EvalSuiteReport
+from ledgertrace.evals.runner import TrajectoryEvalRunner
+from ledgertrace.guardrails.policies import GuardrailViolation
+from ledgertrace.observability.clustering import (
+    FailureTriageReport,
+    cluster_failures,
+    extract_failures_from_states,
+)
+from ledgertrace.observability.tracing import (
+    AuditTracer,
+    TraceSummary,
+    load_spans_jsonl,
+    summarize_traces,
+)
+from ledgertrace.sandbox.python_sandbox import PythonSandbox
+from ledgertrace.sandbox.sql_sandbox import SqlSandbox
+
+logger = logging.getLogger(__name__)
+
+
+class StartAuditRequest(BaseModel):
+    """Payload to start a new stateful multi-agent financial/tax audit."""
+
+    ein: str = Field(..., description="Target organization EIN (XX-XXXXXXX).")
+    objective: str = Field(
+        default="Full IRS Form 990, federal grant, and payroll tax compliance audit",
+        description="Audit objective prompt.",
+    )
+    run_id: str | None = Field(default=None, description="Optional caller-supplied run ID.")
+
+
+class HitlDecisionRequest(BaseModel):
+    """Payload for Human-in-the-Loop approval or rejection of a paused audit."""
+
+    decision: Literal["APPROVE", "REJECT"]
+    reviewer: str = Field(..., min_length=1, max_length=120)
+    notes: str = Field(default="", max_length=2000)
+
+
+class HealthResponse(BaseModel):
+    """Service health and configuration summary."""
+
+    status: Literal["ok"] = "ok"
+    service: str = "ledgertrace"
+    environment: str
+    checkpoint_backend: str
+    ledger_ready: bool
+    filing_count: int
+
+
+def build_checkpoint_store(settings: LedgerTraceSettings) -> CheckpointStore:
+    """Construct the configured checkpoint backend (SQLite locally, DynamoDB on AWS)."""
+    if settings.checkpoint_backend == "dynamodb":
+        if not settings.dynamodb_table_name:
+            raise ValueError(
+                "LEDGERTRACE_DYNAMODB_TABLE_NAME is required when checkpoint_backend='dynamodb'."
+            )
+        return DynamoDbCheckpointStore(
+            settings.dynamodb_table_name,
+            region_name=settings.aws_region,
+        )
+    return SqliteCheckpointStore(settings.resolved_checkpoint_path())
+
+
+def ensure_seeded_ledger(db_path: Path) -> Path:
+    """Seed the DuckDB filings database on first startup if it does not yet exist."""
+    if not db_path.exists():
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        seed_filings_database(db_path)
+    return db_path
+
+
+def _archive_run_traces_to_s3(
+    settings: LedgerTraceSettings,
+    *,
+    run_id: str,
+    trace_dir: Path,
+) -> None:
+    """Best-effort upload of local spans/EMF files to S3 when LEDGERTRACE_TRACE_S3_BUCKET is set."""
+    if not settings.trace_s3_bucket:
+        return
+    try:
+        import boto3
+
+        s3 = boto3.client("s3", region_name=settings.aws_region)
+        for filename in ("spans.jsonl", "metrics_emf.jsonl"):
+            local_file = trace_dir / filename
+            if local_file.exists():
+                key = f"traces/{settings.environment}/{run_id}/{filename}"
+                s3.upload_file(str(local_file), settings.trace_s3_bucket, key)
+    except Exception as exc:  # pragma: no cover - best-effort cloud archival
+        logger.warning("Best-effort S3 trace archival failed for %s: %s", run_id, exc)
+
+
+def create_app(
+    *,
+    settings: LedgerTraceSettings | None = None,
+    checkpoint_store: CheckpointStore | None = None,
+) -> FastAPI:
+    """Create a configured LedgerTrace FastAPI control-plane application."""
+    cfg = settings or LedgerTraceSettings()
+    db_path = ensure_seeded_ledger(cfg.resolved_db_path())
+    trace_dir = cfg.resolved_trace_dir()
+    store = checkpoint_store or build_checkpoint_store(cfg)
+
+    api = FastAPI(
+        title="LedgerTrace AgentOps API",
+        description=(
+            "Production AgentOps control plane for stateful financial/tax-compliance audits, "
+            "Human-in-the-Loop approvals, OpenTelemetry tracing, and failure triage."
+        ),
+        version="0.1.0",
+    )
+
+    def _make_graph() -> tuple[AuditGraph, AuditTracer]:
+        tracer = AuditTracer(
+            trace_dir=trace_dir,
+            environment=cfg.environment,
+            emit_emf_to_stdout=(cfg.checkpoint_backend == "dynamodb"),
+            retain_in_memory=False,
+        )
+        graph = AuditGraph(
+            db_path=db_path,
+            checkpoint_store=store,
+            sql_sandbox=SqlSandbox(
+                db_path,
+                max_rows=cfg.sql_max_rows,
+                timeout_seconds=cfg.sql_timeout_seconds,
+            ),
+            python_sandbox=PythonSandbox(
+                timeout_seconds=cfg.python_timeout_seconds,
+                max_cpu_seconds=cfg.python_max_cpu_seconds,
+                max_memory_mb=cfg.python_max_memory_mb,
+                max_output_bytes=cfg.python_max_output_bytes,
+            ),
+            tracer=tracer,
+        )
+        return graph, tracer
+
+    @api.get("/health", response_model=HealthResponse)
+    def health() -> HealthResponse:
+        sbx = SqlSandbox(db_path, max_rows=10, timeout_seconds=cfg.sql_timeout_seconds)
+        res = sbx.execute("SELECT COUNT(*) AS cnt FROM form_990_filings")
+        count = int(res.rows[0]["cnt"]) if res.ok and res.rows else 0
+        return HealthResponse(
+            environment=cfg.environment,
+            checkpoint_backend=cfg.checkpoint_backend,
+            ledger_ready=res.ok and count > 0,
+            filing_count=count,
+        )
+
+    @api.get("/filings")
+    def list_filings() -> dict[str, Any]:
+        sbx = SqlSandbox(db_path, max_rows=100, timeout_seconds=cfg.sql_timeout_seconds)
+        res = sbx.execute(
+            """
+            SELECT ein, org_name, fiscal_year, total_revenue, total_expenses, net_assets_eoy
+            FROM form_990_filings
+            ORDER BY ein, fiscal_year DESC
+            """
+        )
+        if not res.ok:
+            raise HTTPException(status_code=500, detail=res.error or "Failed to query filings.")
+        return {"count": res.row_count, "filings": res.rows}
+
+    @api.post("/audits", response_model=AuditState)
+    def start_audit(req: StartAuditRequest) -> AuditState:
+        graph, tracer = _make_graph()
+        try:
+            state = graph.start_run(
+                ein=req.ein,
+                objective=req.objective,
+                run_id=req.run_id,
+            )
+            _archive_run_traces_to_s3(cfg, run_id=state.run_id, trace_dir=trace_dir)
+            return state
+        except GuardrailViolation as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        finally:
+            tracer.shutdown()
+
+    @api.get("/audits", response_model=list[AuditState])
+    def list_audits(limit: int = Query(default=50, ge=1, le=500)) -> list[AuditState]:
+        return store.list_runs(limit=limit)
+
+    @api.get("/audits/{run_id}", response_model=AuditState)
+    def get_audit(run_id: str) -> AuditState:
+        state = store.load(run_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"Audit run '{run_id}' not found.")
+        return state
+
+    @api.post("/audits/{run_id}/hitl", response_model=AuditState)
+    def submit_hitl_decision(run_id: str, req: HitlDecisionRequest) -> AuditState:
+        graph, tracer = _make_graph()
+        try:
+            state = graph.record_hitl_decision(
+                run_id,
+                decision=req.decision,
+                reviewer=req.reviewer,
+                notes=req.notes,
+                auto_resume=True,
+            )
+            _archive_run_traces_to_s3(cfg, run_id=state.run_id, trace_dir=trace_dir)
+            return state
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GuardrailViolation as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            tracer.shutdown()
+
+    @api.post("/audits/{run_id}/resume", response_model=AuditState)
+    def resume_audit(run_id: str) -> AuditState:
+        graph, tracer = _make_graph()
+        try:
+            state = graph.resume_run(run_id)
+            _archive_run_traces_to_s3(cfg, run_id=state.run_id, trace_dir=trace_dir)
+            return state
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            tracer.shutdown()
+
+    @api.get("/traces", response_model=list[TraceSummary])
+    def get_traces(run_id: str | None = Query(default=None)) -> list[TraceSummary]:
+        spans = load_spans_jsonl(trace_dir / "spans.jsonl")
+        summaries = summarize_traces(spans)
+        if run_id is not None:
+            summaries = [s for s in summaries if s.run_id == run_id]
+        return summaries
+
+    @api.get("/triage", response_model=FailureTriageReport)
+    def get_triage(limit: int = Query(default=200, ge=1, le=1000)) -> FailureTriageReport:
+        runs = store.list_runs(limit=limit)
+        instances = extract_failures_from_states(runs)
+        return cluster_failures(
+            instances,
+            total_runs=len(runs),
+            source=f"api:{cfg.checkpoint_backend}",
+        )
+
+    @api.post("/evals/run", response_model=EvalSuiteReport)
+    def run_eval_suite() -> EvalSuiteReport:
+        runner = TrajectoryEvalRunner(db_path=db_path)
+        return runner.run()
+
+    return api
+
+
+app = create_app()
