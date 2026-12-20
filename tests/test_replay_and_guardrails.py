@@ -115,17 +115,21 @@ def test_pii_redactor_scrubs_sensitive_fields_but_preserves_irs_ein() -> None:
     redactor = PiiRedactor()
     sample = (
         "Audit EIN 36-4419208; contact jane.doe@example.org or 312-555-0199, "
-        "SSN 123-45-6789, account number: 987654321012."
+        "phone: 3125550188, +13125550177, SSN 123-45-6789, SSN: 987654321, "
+        "account number: 987654321012."
     )
     cleaned, counts = redactor.redact_text(sample)
     assert "36-4419208" in cleaned
     assert "123-45-6789" not in cleaned
+    assert "987654321" not in cleaned
     assert "jane.doe@example.org" not in cleaned
     assert "312-555-0199" not in cleaned
+    assert "3125550188" not in cleaned
+    assert "+13125550177" not in cleaned
     assert "987654321012" not in cleaned
-    assert counts["SSN"] == 1
+    assert counts["SSN"] == 2
     assert counts["EMAIL"] == 1
-    assert counts["PHONE"] == 1
+    assert counts["PHONE"] == 3
     assert counts["BANK_ACCOUNT"] == 1
 
 

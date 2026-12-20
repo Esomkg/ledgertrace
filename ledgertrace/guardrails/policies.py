@@ -62,6 +62,13 @@ class ToolRbacPolicy:
 _PII_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("SSN", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
     (
+        "SSN",
+        re.compile(
+            r"(?i)\b(?:ssn|social\s+security(?:\s*(?:number|no\.?|#))?)\s*[:=#]?\s*\d{9}\b"
+        ),
+        "[REDACTED_SSN]",
+    ),
+    (
         "EMAIL",
         re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
         "[REDACTED_EMAIL]",
@@ -69,6 +76,14 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "PHONE",
         re.compile(r"(?<!\d)(?:\+1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b"),
+        "[REDACTED_PHONE]",
+    ),
+    (
+        "PHONE",
+        re.compile(
+            r"(?i)(?:\b(?:phone|tel|telephone|mobile|cell|fax)"
+            r"(?:\s*(?:number|no\.?|#))?\s*[:=#]?\s*(?:\+?1)?\d{10}\b|\+1\d{10}\b)"
+        ),
         "[REDACTED_PHONE]",
     ),
     (
