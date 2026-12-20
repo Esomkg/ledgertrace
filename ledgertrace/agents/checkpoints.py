@@ -47,10 +47,12 @@ class SqliteCheckpointStore:
     def _restrict_sqlite_files(self) -> None:
         if os.name != "posix":
             return
-        for suffix in ("", "-wal", "-shm"):
-            candidate = Path(f"{self.db_path}{suffix}")
-            if candidate.exists():
-                os.chmod(candidate, 0o600)
+        bases = {self.db_path, self.db_path.resolve()}
+        for base in bases:
+            for suffix in ("", "-wal", "-shm"):
+                candidate = Path(f"{base}{suffix}")
+                if candidate.exists():
+                    os.chmod(candidate, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
         self._create_private_if_missing(self.db_path)
