@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Protocol
@@ -25,11 +26,32 @@ class SqliteCheckpointStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_private_file(self.db_path)
         self._init_schema()
+        self._restrict_sqlite_files()
+
+    @staticmethod
+    def _ensure_private_file(path: Path) -> None:
+        if os.name != "posix":
+            return
+        if not path.exists():
+            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        os.chmod(path, 0o600)
+
+    def _restrict_sqlite_files(self) -> None:
+        if os.name != "posix":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{self.db_path}{suffix}")
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
+        self._ensure_private_file(self.db_path)
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.execute("PRAGMA journal_mode=WAL")
+        self._restrict_sqlite_files()
         return conn
 
     def _init_schema(self) -> None:

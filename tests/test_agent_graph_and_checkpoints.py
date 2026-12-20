@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -183,3 +185,13 @@ def test_cli_audit_approve_and_runs_end_to_end(env_paths: tuple[Path, Path]) -> 
     listed = json.loads(runs_res.stdout)
     assert len(listed) == 1
     assert listed[0]["run_id"] == run_id
+
+
+def test_checkpoint_db_created_with_owner_only_permissions(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX file mode check only applies on Unix")
+    cp_path = tmp_path / "private_checkpoints.db"
+    SqliteCheckpointStore(cp_path)
+    mode = stat.S_IMODE(cp_path.stat().st_mode)
+    assert mode == 0o600
+
