@@ -142,6 +142,16 @@ def compute_math_reconciliation_score(case: EvalCase, state: AuditState) -> floa
         payroll_gap = py_res.get("payroll_remittance_gap")
         over_grants = py_res.get("over_disbursed_grants")
 
+        findings = state.verification_report.findings
+        net_finding = next(
+            (f for f in findings if f.rule_id == "IRS_990_NET_ASSETS_ROLLFORWARD"), None
+        )
+        payroll_findings = [f for f in findings if f.rule_id == "IRS_941_PAYROLL_REMITTANCE"]
+        grant_over_flagged = any(
+            f.rule_id == "FED_GRANT_AWARD_CEILING" and not f.passed for f in findings
+        )
+        payroll_flagged = any(not f.passed for f in payroll_findings)
+
         if len(state.sql_results) >= 3 and all(r.ok for r in state.sql_results[:3]):
             filings_rows = state.sql_results[0].rows
             grants_rows = state.sql_results[1].rows
@@ -156,8 +166,10 @@ def compute_math_reconciliation_score(case: EvalCase, state: AuditState) -> floa
                 )
                 expected_net_var = float(Decimal(str(f0["net_assets_eoy"])) - expected_eoy)
                 net_matches = (
-                    isinstance(net_var, (int, float))
+                    net_finding is not None
+                    and isinstance(net_var, (int, float))
                     and abs(float(net_var) - expected_net_var) <= 0.01
+                    and abs(float(net_var) - float(net_finding.variance)) <= 0.01
                 )
             else:
                 net_matches = False
@@ -181,24 +193,22 @@ def compute_math_reconciliation_score(case: EvalCase, state: AuditState) -> floa
                     Decimal("0"),
                 )
             )
+            # Ensure planner SQL did not omit verifier-flagged grant/payroll anomalies
+            grant_coverage_ok = (not grant_over_flagged) or bool(expected_over_grants)
+            payroll_coverage_ok = len(payroll_rows) >= len(payroll_findings) and (
+                (not payroll_flagged) or abs(expected_payroll_gap) > 0.01
+            )
             payroll_matches = (
-                isinstance(payroll_gap, (int, float))
+                payroll_coverage_ok
+                and isinstance(payroll_gap, (int, float))
                 and abs(float(payroll_gap) - expected_payroll_gap) <= 0.01
             )
             grants_match = (
-                isinstance(over_grants, list) and over_grants == expected_over_grants
+                grant_coverage_ok
+                and isinstance(over_grants, list)
+                and over_grants == expected_over_grants
             )
         else:
-            findings = state.verification_report.findings
-            net_finding = next(
-                (f for f in findings if f.rule_id == "IRS_990_NET_ASSETS_ROLLFORWARD"), None
-            )
-            payroll_findings = [
-                f for f in findings if f.rule_id == "IRS_941_PAYROLL_REMITTANCE"
-            ]
-            grant_over_flagged = any(
-                f.rule_id == "FED_GRANT_AWARD_CEILING" and not f.passed for f in findings
-            )
             net_matches = (
                 net_finding is not None
                 and isinstance(net_var, (int, float))

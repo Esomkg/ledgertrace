@@ -145,6 +145,29 @@ def test_mixed_year_ledger_reconciles_python_output_against_fetched_sql_rows(
     assert report.avg_math_accuracy == 1.0
 
 
+def test_gate_fails_when_planner_sql_omits_seeded_payroll_anomaly(seeded_db: Path) -> None:
+    class OmittingPayrollSqlLLM(DeterministicAuditLLM):
+        """Filters out payroll rows in SQL so Python misses a verifier-flagged shortfall."""
+
+        def plan_audit(self, ein: str, objective: str) -> AuditPlan:
+            plan = super().plan_audit(ein, objective)
+            queries = list(plan.sql_queries)
+            queries[2] = queries[2].replace("WHERE ", "WHERE 1 = 0 AND ")
+            return plan.model_copy(update={"sql_queries": queries})
+
+    def bad_factory(db_path: Path, store: SqliteCheckpointStore) -> AuditGraph:
+        return AuditGraph(db_path=db_path, checkpoint_store=store, llm=OmittingPayrollSqlLLM())
+
+    cases = [c for c in default_benchmark_suite() if c.case_id == "golden-hitl-approve-gulf-coast"]
+    report = TrajectoryEvalRunner(
+        db_path=seeded_db,
+        cases=cases,
+        graph_factory=bad_factory,
+    ).run()
+    assert report.passed is False
+    assert report.avg_math_accuracy < 1.0
+
+
 def test_gate_fails_when_auto_approve_hitl_case_completes_without_pause(seeded_db: Path) -> None:
     class SkipHitlGraph(AuditGraph):
         def _run_hitl_gate(self, state):  # type: ignore[override]
