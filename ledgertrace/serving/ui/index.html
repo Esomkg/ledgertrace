@@ -649,7 +649,7 @@
         return;
       }
       box.innerHTML = cachedRuns.map(r => `
-        <div class="run-item ${r.run_id === selectedRunId ? "selected" : ""}" onclick="selectRun('${esc(r.run_id)}')">
+        <div class="run-item ${r.run_id === selectedRunId ? "selected" : ""}" data-run-id="${esc(r.run_id)}">
           <div class="run-head">
             <span class="run-id">${esc(r.run_id)}</span>
             <span class="badge badge-${esc(r.status)}">${esc(r.status)}</span>
@@ -904,6 +904,13 @@
         btn.disabled = false;
       }
     }
+
+    document.getElementById("runsList").addEventListener("click", (evt) => {
+      const item = evt.target.closest(".run-item[data-run-id]");
+      if (item && item.dataset.runId) {
+        selectRun(item.dataset.runId);
+      }
+    });
 
     (async function init() {
       await loadFilings();
