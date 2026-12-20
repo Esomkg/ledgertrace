@@ -175,7 +175,7 @@ def classify_failure(
         or "tool call limit" in err_lower
     ):
         return "BUDGET_EXCEEDED"
-    if "invalid ein" in err_lower or "ein format" in err_lower or "valueerror" in err_lower:
+    if "invalid ein" in err_lower or "ein format" in err_lower:
         return "INVALID_INPUT"
     if (
         "checkpoint" in err_lower
@@ -207,6 +207,8 @@ def classify_failure(
     ):
         if "simulated crash" not in err_lower:
             return "VERIFIER_OR_DATA_ERROR"
+    if "valueerror" in err_lower:
+        return "INVALID_INPUT"
     if "simulated crash" in err_lower or "timeout" in err_lower or "connection" in err_lower:
         return "TRANSIENT_NODE_CRASH"
     return "UNKNOWN_FAILURE"
