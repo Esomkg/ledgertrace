@@ -63,7 +63,7 @@ class AuditGraph:
         self.checkpoint_store = checkpoint_store
         self.replayer = replayer
         self.recorder = recorder
-        self.tracer = tracer or AuditTracer()
+        self.tracer = tracer or AuditTracer(retain_in_memory=False)
         self.llm: AuditLLMProvider = (
             replayer if replayer is not None else (llm or DeterministicAuditLLM())
         )

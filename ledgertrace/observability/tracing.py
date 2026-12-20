@@ -137,17 +137,26 @@ def _append_private_lines(path: Path, lines: Sequence[str]) -> None:
 
 
 class JsonlSpanExporter(SpanExporter):
-    """OpenTelemetry SpanExporter that stores spans in memory and optionally appends to JSONL."""
+    """OpenTelemetry SpanExporter that optionally stores spans in memory and/or appends to JSONL."""
 
-    def __init__(self, output_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        output_path: Path | None = None,
+        *,
+        retain_in_memory: bool = True,
+    ) -> None:
         self.output_path = Path(output_path) if output_path is not None else None
+        self.retain_in_memory = retain_in_memory
         self._lock = threading.Lock()
         self._records: list[SpanRecord] = []
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        if not self.retain_in_memory and self.output_path is None:
+            return SpanExportResult.SUCCESS
         records = [SpanRecord.from_readable_span(span) for span in spans]
         with self._lock:
-            self._records.extend(records)
+            if self.retain_in_memory:
+                self._records.extend(records)
             if self.output_path is not None:
                 try:
                     _append_private_lines(
@@ -286,15 +295,20 @@ class AuditTracer:
         service_name: str = "ledgertrace",
         environment: str = "dev",
         emit_emf_to_stdout: bool = False,
+        retain_in_memory: bool = True,
     ) -> None:
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
         self.service_name = service_name
         self.environment = environment
         self.emit_emf_to_stdout = emit_emf_to_stdout
+        self.retain_in_memory = retain_in_memory
 
         spans_path = (self.trace_dir / "spans.jsonl") if self.trace_dir is not None else None
         self.emf_path = (self.trace_dir / "metrics_emf.jsonl") if self.trace_dir is not None else None
-        self.exporter = JsonlSpanExporter(output_path=spans_path)
+        self.exporter = JsonlSpanExporter(
+            output_path=spans_path,
+            retain_in_memory=retain_in_memory,
+        )
 
         resource = Resource.create(
             {
@@ -303,7 +317,7 @@ class AuditTracer:
                 "deployment.environment": environment,
             }
         )
-        self._provider = TracerProvider(resource=resource)
+        self._provider = TracerProvider(resource=resource, shutdown_on_exit=False)
         self._provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         self._tracer = self._provider.get_tracer("ledgertrace.agents.graph", "0.1.0")
         self._emf_records: list[dict[str, Any]] = []
@@ -375,7 +389,8 @@ class AuditTracer:
             environment=self.environment,
         )
         with self._emf_lock:
-            self._emf_records.append(payload)
+            if self.retain_in_memory:
+                self._emf_records.append(payload)
             if self.emf_path is not None:
                 try:
                     _append_private_lines(self.emf_path, [json.dumps(payload)])
