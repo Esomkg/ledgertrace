@@ -51,6 +51,7 @@ class TraceCassette(BaseModel):
     final_status: str = "PENDING"
     final_error: str | None = None
     final_report_sha256: str | None = None
+    hitl_decision: dict[str, Any] | None = None
     entries: list[CassetteEntry] = Field(default_factory=list)
     cassette_sha256: str = ""
     created_at_utc: str = Field(default_factory=utc_now_iso)
@@ -65,6 +66,7 @@ class TraceCassette(BaseModel):
             "final_status": self.final_status,
             "final_error": self.final_error,
             "final_report_sha256": self.final_report_sha256,
+            "hitl_decision": self.hitl_decision,
             "entries": [
                 {
                     "seq": e.seq,
@@ -130,9 +132,14 @@ class TraceCassette(BaseModel):
 class CassetteRecorder:
     """Captures LLM and tool interactions (PII-redacted) into an immutable TraceCassette."""
 
-    def __init__(self, *, redactor: PiiRedactor | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        redactor: PiiRedactor | None = None,
+        initial_entries: list[CassetteEntry] | None = None,
+    ) -> None:
         self.redactor = redactor or PiiRedactor()
-        self.entries: list[CassetteEntry] = []
+        self.entries: list[CassetteEntry] = list(initial_entries) if initial_entries else []
 
     def record(
         self,
@@ -170,6 +177,9 @@ class CassetteRecorder:
         redacted_error: str | None = None
         if state.error is not None:
             redacted_error, _ = self.redactor.redact_text(state.error)
+        recorded_hitl: dict[str, Any] | None = None
+        if state.hitl_decision is not None:
+            recorded_hitl, _ = self.redactor.redact_value(state.hitl_decision.model_dump())
         cassette = TraceCassette(
             run_id=state.run_id,
             ein=state.ein,
@@ -178,6 +188,7 @@ class CassetteRecorder:
             final_status=state.status,
             final_error=redacted_error,
             final_report_sha256=report_hash,
+            hitl_decision=recorded_hitl,
             entries=list(self.entries),
         )
         cassette.cassette_sha256 = cassette.compute_digest()

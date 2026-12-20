@@ -14,7 +14,7 @@ from ledgertrace.agents.checkpoints import SqliteCheckpointStore
 from ledgertrace.agents.graph import AuditGraph
 from ledgertrace.config import LedgerTraceSettings
 from ledgertrace.data.filings import seed_filings_database
-from ledgertrace.replay.cassette import CassetteRecorder
+from ledgertrace.replay.cassette import CassetteRecorder, TraceCassette
 from ledgertrace.sandbox.python_sandbox import PythonSandbox
 from ledgertrace.sandbox.sql_sandbox import SqlSandbox
 from ledgertrace.verifiers.tax_rules import run_deterministic_audit
@@ -240,11 +240,33 @@ def approve(
     notes: Annotated[str, typer.Option("--notes", help="Optional approval notes.")] = "",
     db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
     checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    record_from: Annotated[
+        Path | None,
+        typer.Option(
+            "--record-from",
+            help="Paused cassette JSON to extend with the HITL decision and final report.",
+        ),
+    ] = None,
+    record_path: Annotated[
+        Path | None,
+        typer.Option("--record", help="Save completed immutable cassette JSON to this path."),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
 ) -> None:
     """Record a Human-in-the-Loop (HITL) decision and resume the paused audit run."""
     settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
-    graph = _build_graph(settings)
+    recorder: CassetteRecorder | None = None
+    if record_path is not None:
+        initial_entries = None
+        if record_from is not None:
+            prior = TraceCassette.load(record_from)
+            if prior.run_id != run_id:
+                raise typer.BadParameter(
+                    f"--record-from cassette belongs to run '{prior.run_id}', not '{run_id}'."
+                )
+            initial_entries = prior.entries
+        recorder = CassetteRecorder(initial_entries=initial_entries)
+    graph = _build_graph(settings, recorder=recorder)
     state = graph.record_hitl_decision(
         run_id,
         decision=decision,
@@ -252,6 +274,9 @@ def approve(
         notes=notes,
         auto_resume=True,
     )
+    if recorder is not None and record_path is not None:
+        cassette = recorder.finalize(state, provider_name=graph.llm.provider_name)
+        cassette.save(record_path)
     if as_json:
         typer.echo(state.model_dump_json(indent=2))
         if state.status == "FAILED":

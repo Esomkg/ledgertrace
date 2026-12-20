@@ -545,5 +545,13 @@ class AuditGraph:
             objective=cassette.objective,
             run_id=f"replay-{cassette.run_id}-{uuid.uuid4().hex[:6]}",
         )
+        if state.status == "PAUSED_HITL" and cassette.hitl_decision is not None:
+            state = graph.record_hitl_decision(
+                state.run_id,
+                decision=str(cassette.hitl_decision["decision"]),
+                reviewer=str(cassette.hitl_decision["reviewer"]),
+                notes=str(cassette.hitl_decision.get("notes", "")),
+                auto_resume=True,
+            )
         equivalence = verify_replay_equivalence(cassette, state, replayer)
         return state, equivalence

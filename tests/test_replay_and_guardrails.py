@@ -310,3 +310,69 @@ def test_failed_missing_filing_replays_exact_error_and_rejects_exhausted_mismatc
     assert eq_trunc["error_match"] is False
 
 
+def test_cli_record_approve_and_replay_full_hitl_run(
+    env_paths: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    db_path, cp_path = env_paths
+    paused_cassette = tmp_path / "paused.cassette.json"
+    final_cassette = tmp_path / "approved_full.cassette.json"
+
+    audit_res = runner.invoke(
+        app,
+        [
+            "audit",
+            "--ein",
+            "36-4419208",
+            "--db-path",
+            str(db_path),
+            "--checkpoint-path",
+            str(cp_path),
+            "--record",
+            str(paused_cassette),
+            "--json",
+        ],
+    )
+    assert audit_res.exit_code == 0
+    paused = json.loads(audit_res.stdout)
+    assert paused["status"] == "PAUSED_HITL"
+
+    approve_res = runner.invoke(
+        app,
+        [
+            "approve",
+            paused["run_id"],
+            "--decision",
+            "APPROVE",
+            "--reviewer",
+            "senior-auditor",
+            "--notes",
+            "Verified grant over-disbursement.",
+            "--db-path",
+            str(db_path),
+            "--checkpoint-path",
+            str(cp_path),
+            "--record-from",
+            str(paused_cassette),
+            "--record",
+            str(final_cassette),
+            "--json",
+        ],
+    )
+    assert approve_res.exit_code == 0
+    done = json.loads(approve_res.stdout)
+    assert done["status"] == "COMPLETED"
+
+    # Delete DuckDB ledger and replay the full HITL run offline
+    db_path.unlink()
+    rep_res = runner.invoke(
+        app,
+        ["replay", str(final_cassette), "--checkpoint-path", str(cp_path), "--json"],
+    )
+    assert rep_res.exit_code == 0
+    rep_payload = json.loads(rep_res.stdout)
+    assert rep_payload["equivalence"]["exact_match"] is True
+    assert rep_payload["equivalence"]["replayed_status"] == "COMPLETED"
+
+
+
