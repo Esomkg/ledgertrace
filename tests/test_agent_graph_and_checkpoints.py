@@ -1,0 +1,185 @@
+"""Tests for M2 stateful multi-agent audit DAG, crash recovery, checkpoints, and HITL pause/resume."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from ledgertrace.agents.checkpoints import SqliteCheckpointStore
+from ledgertrace.agents.graph import AuditGraph
+from ledgertrace.agents.state import DAG_NODES
+from ledgertrace.cli import app
+from ledgertrace.data.filings import seed_filings_database
+
+runner = CliRunner()
+
+
+@pytest.fixture()
+def env_paths(tmp_path: Path) -> tuple[Path, Path]:
+    db_path = tmp_path / "filings.duckdb"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_filings_database(db_path)
+    return db_path, cp_path
+
+
+def test_clean_org_completes_full_dag_without_hitl_pause(env_paths: tuple[Path, Path]) -> None:
+    db_path, cp_path = env_paths
+    store = SqliteCheckpointStore(cp_path)
+    graph = AuditGraph(db_path=db_path, checkpoint_store=store)
+
+    state = graph.start_run(ein="13-1624100")
+    assert state.status == "COMPLETED"
+    assert state.hitl_required is False
+    assert state.completed_nodes == list(DAG_NODES)
+    assert state.final_report is not None
+    assert "Civic Health Foundation" in state.final_report
+    # 3 SQL queries + 1 Python sandbox + 1 deterministic verifier = 5 tool calls
+    assert len(state.tool_calls) == 5
+    assert store.history_count(state.run_id) >= len(DAG_NODES)
+
+
+def test_anomalous_org_pauses_at_hitl_and_resumes_without_rerunning_prior_tools(
+    env_paths: tuple[Path, Path],
+) -> None:
+    db_path, cp_path = env_paths
+    store = SqliteCheckpointStore(cp_path)
+    graph = AuditGraph(db_path=db_path, checkpoint_store=store)
+
+    paused = graph.start_run(ein="36-4419208")
+    assert paused.status == "PAUSED_HITL"
+    assert paused.hitl_required is True
+    assert paused.final_report is None
+    assert paused.completed_nodes == [
+        "planner",
+        "sql_analyst",
+        "python_analyst",
+        "verifier",
+        "critic",
+    ]
+    tool_calls_before_pause = len(paused.tool_calls)
+    assert tool_calls_before_pause == 5
+
+    # Resuming without a decision stays paused and executes zero new tools
+    still_paused = graph.resume_run(paused.run_id)
+    assert still_paused.status == "PAUSED_HITL"
+    assert len(still_paused.tool_calls) == tool_calls_before_pause
+
+    # Approving resumes straight through hitl_gate -> reporter without re-running tools
+    completed = graph.record_hitl_decision(
+        paused.run_id,
+        decision="APPROVE",
+        reviewer="lead-auditor@treasury.gov",
+        notes="Confirmed HUD over-disbursement and $1.45M rollforward issue for referral.",
+    )
+    assert completed.status == "COMPLETED"
+    assert completed.completed_nodes == list(DAG_NODES)
+    assert len(completed.tool_calls) == tool_calls_before_pause
+    assert completed.final_report is not None
+    assert "APPROVE" in completed.final_report
+    assert "lead-auditor@treasury.gov" in completed.final_report
+
+
+def test_hitl_rejection_transitions_to_rejected_hitl(env_paths: tuple[Path, Path]) -> None:
+    db_path, cp_path = env_paths
+    store = SqliteCheckpointStore(cp_path)
+    graph = AuditGraph(db_path=db_path, checkpoint_store=store)
+
+    paused = graph.start_run(ein="75-2901144")
+    assert paused.status == "PAUSED_HITL"
+
+    rejected = graph.record_hitl_decision(
+        paused.run_id,
+        decision="REJECT",
+        reviewer="compliance-officer",
+        notes="Hold report pending amended Form 941 receipt.",
+    )
+    assert rejected.status == "REJECTED_HITL"
+    assert rejected.final_report is not None
+    assert "REJECT" in rejected.final_report
+
+
+def test_crash_recovery_resumes_from_exact_failed_node_without_rerunning_prior_tools(
+    env_paths: tuple[Path, Path],
+) -> None:
+    db_path, cp_path = env_paths
+    store = SqliteCheckpointStore(cp_path)
+    graph = AuditGraph(db_path=db_path, checkpoint_store=store)
+
+    crashed = graph.start_run(ein="13-1624100", fail_at_node="verifier")
+    assert crashed.status == "FAILED"
+    assert crashed.current_node == "verifier"
+    assert "Simulated crash" in (crashed.error or "")
+    assert crashed.completed_nodes == ["planner", "sql_analyst", "python_analyst"]
+    # 3 SQL + 1 Python already ran and were checkpointed
+    assert len(crashed.tool_calls) == 4
+
+    # Resume from persisted checkpoint: should NOT re-run sql_analyst or python_analyst
+    recovered = graph.resume_run(crashed.run_id)
+    assert recovered.status == "COMPLETED"
+    assert recovered.completed_nodes == list(DAG_NODES)
+    # Exactly 1 new tool call (deterministic_tax_verifier), total 5 (no duplicates!)
+    assert len(recovered.tool_calls) == 5
+    tool_names = [t.tool_name for t in recovered.tool_calls]
+    assert tool_names.count("sql_sandbox") == 3
+    assert tool_names.count("python_sandbox") == 1
+    assert tool_names.count("deterministic_tax_verifier") == 1
+
+
+def test_invalid_ein_format_rejected_before_sql_generation(env_paths: tuple[Path, Path]) -> None:
+    db_path, cp_path = env_paths
+    store = SqliteCheckpointStore(cp_path)
+    graph = AuditGraph(db_path=db_path, checkpoint_store=store)
+
+    with pytest.raises(ValueError, match="Invalid EIN format"):
+        graph.start_run(ein="13-1624100' OR '1'='1")
+
+
+def test_cli_audit_approve_and_runs_end_to_end(env_paths: tuple[Path, Path]) -> None:
+    db_path, cp_path = env_paths
+
+    audit_res = runner.invoke(
+        app,
+        [
+            "audit",
+            "--ein",
+            "36-4419208",
+            "--db-path",
+            str(db_path),
+            "--checkpoint-path",
+            str(cp_path),
+            "--json",
+        ],
+    )
+    assert audit_res.exit_code == 0
+    paused = json.loads(audit_res.stdout)
+    assert paused["status"] == "PAUSED_HITL"
+    run_id = paused["run_id"]
+
+    approve_res = runner.invoke(
+        app,
+        [
+            "approve",
+            run_id,
+            "--decision",
+            "APPROVE",
+            "--reviewer",
+            "cli-reviewer",
+            "--db-path",
+            str(db_path),
+            "--checkpoint-path",
+            str(cp_path),
+            "--json",
+        ],
+    )
+    assert approve_res.exit_code == 0
+    done = json.loads(approve_res.stdout)
+    assert done["status"] == "COMPLETED"
+
+    runs_res = runner.invoke(app, ["runs", "--checkpoint-path", str(cp_path), "--json"])
+    assert runs_res.exit_code == 0
+    listed = json.loads(runs_res.stdout)
+    assert len(listed) == 1
+    assert listed[0]["run_id"] == run_id
