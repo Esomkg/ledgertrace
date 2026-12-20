@@ -208,8 +208,14 @@ def test_checkpoint_db_created_with_owner_only_permissions(tmp_path: Path) -> No
     # Dangling symlink must be rejected instead of creating a target with default umask
     dangling = tmp_path / "dangling_cp.db"
     dangling.symlink_to(tmp_path / "nonexistent_target.db")
-    with pytest.raises(ValueError, match="symlink"):
+    with pytest.raises(ValueError, match="dangling symlink"):
         SqliteCheckpointStore(dangling)
+
+    # Valid symlink pointing to an existing checkpoint DB remains accessible
+    valid_link = tmp_path / "valid_link_cp.db"
+    valid_link.symlink_to(cp_path)
+    linked_store = SqliteCheckpointStore(valid_link)
+    assert linked_store.list_runs() == []
 
 
 def test_resume_rejects_mismatched_ledger_db(tmp_path: Path) -> None:
