@@ -15,6 +15,7 @@ from ledgertrace.agents.graph import AuditGraph
 from ledgertrace.agents.state import DAG_NODES
 from ledgertrace.cli import app
 from ledgertrace.data.filings import seed_filings_database
+from ledgertrace.sandbox.sql_sandbox import SqlSandbox
 
 runner = CliRunner()
 
@@ -314,6 +315,25 @@ def test_cli_audit_and_resume_exit_nonzero_on_failed_run(env_paths: tuple[Path, 
         ],
     )
     assert resume_res.exit_code == 1
+
+
+def test_truncated_sql_results_fail_audit_instead_of_reconciling_partial_data(
+    env_paths: tuple[Path, Path],
+) -> None:
+    db_path, cp_path = env_paths
+    store = SqliteCheckpointStore(cp_path)
+    # 36-4419208 has 2 federal_grants rows, so max_rows=1 forces truncation
+    graph = AuditGraph(
+        db_path=db_path,
+        checkpoint_store=store,
+        sql_sandbox=SqlSandbox(db_path, max_rows=1),
+    )
+
+    state = graph.start_run(ein="36-4419208")
+    assert state.status == "FAILED"
+    assert state.current_node == "sql_analyst"
+    assert "truncated" in (state.error or "").lower()
+
 
 
 

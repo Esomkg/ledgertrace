@@ -244,19 +244,31 @@ class AuditGraph:
             res = self.sql_sandbox.execute(query)
             results.append(res)
             total_rows += res.row_count
+            truncation_error = (
+                f"SQL query {idx} result was truncated at {res.row_count} rows; "
+                "refusing incomplete audit data."
+                if res.truncated
+                else None
+            )
             state.tool_calls.append(
                 ToolCallRecord(
                     node="sql_analyst",
                     tool_name="sql_sandbox",
                     tool_input={"query_index": idx, "sql": query},
-                    ok=res.ok,
+                    ok=res.ok and not res.truncated,
                     duration_ms=res.duration_ms,
-                    error=res.error,
-                    output_summary={"row_count": res.row_count, "columns": res.columns},
+                    error=res.error or truncation_error,
+                    output_summary={
+                        "row_count": res.row_count,
+                        "columns": res.columns,
+                        "truncated": res.truncated,
+                    },
                 )
             )
             if not res.ok:
                 raise RuntimeError(f"SQL query {idx} failed: {res.error}")
+            if truncation_error is not None:
+                raise RuntimeError(truncation_error)
         state.sql_results = results
         return f"Executed {len(results)} read-only SQL queries ({total_rows} total rows)."
 
