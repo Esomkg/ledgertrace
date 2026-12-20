@@ -160,8 +160,9 @@ class AuditGraph:
             ein=state.ein,
             operation="resume_run",
         ) as (root_span, trace_id):
-            if state.trace_id is None:
-                state.trace_id = trace_id
+            if state.trace_id is not None:
+                root_span.set_attribute("audit.previous_trace_id", state.trace_id)
+            state.trace_id = trace_id
             state.status = "RUNNING"
             state.error = None
             self.checkpoint_store.save(state)
