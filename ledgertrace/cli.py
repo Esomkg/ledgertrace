@@ -57,6 +57,24 @@ def _build_settings(
     return LedgerTraceSettings(**overrides)
 
 
+def _validate_no_telemetry_collision(
+    trace_dir: Path | None,
+    *labeled_paths: tuple[str, Path | None],
+) -> None:
+    """Reject cassette paths that collide with OpenTelemetry or EMF export files."""
+    if trace_dir is None:
+        return
+    telemetry_files = {
+        (trace_dir / "spans.jsonl").resolve(),
+        (trace_dir / "metrics_emf.jsonl").resolve(),
+    }
+    for flag_name, path in labeled_paths:
+        if path is not None and path.resolve() in telemetry_files:
+            raise typer.BadParameter(
+                f"{flag_name} ('{path}') collides with telemetry export files in '{trace_dir}'."
+            )
+
+
 def _build_graph(
     settings: LedgerTraceSettings,
     *,
@@ -240,6 +258,7 @@ def audit(
         checkpoint_path=checkpoint_path,
         trace_dir=trace_dir,
     )
+    _validate_no_telemetry_collision(settings.trace_dir, ("--record", record_path))
     recorder = CassetteRecorder() if record_path is not None else None
     effective_trace_dir = trace_dir or settings.trace_dir
     tracer = (
@@ -313,6 +332,11 @@ def approve(
         db_path=db_path,
         checkpoint_path=checkpoint_path,
         trace_dir=trace_dir,
+    )
+    _validate_no_telemetry_collision(
+        settings.trace_dir,
+        ("--record-from", record_from),
+        ("--record", record_path),
     )
     recorder: CassetteRecorder | None = None
     if record_path is not None:

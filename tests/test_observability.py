@@ -431,3 +431,22 @@ def test_cli_traces_and_triage_commands(seeded_db: Path, tmp_path: Path) -> None
     assert approve_res.exit_code == 0, approve_res.output
     hitl_spans = load_spans_jsonl(hitl_trace_dir / "spans.jsonl")
     assert any(s.name == "audit.resume_run" for s in hitl_spans)
+
+    # Cassette path colliding with telemetry export file must be rejected
+    collision_res = runner.invoke(
+        app,
+        [
+            "audit",
+            "--ein",
+            "13-1624100",
+            "--db-path",
+            str(seeded_db),
+            "--checkpoint-path",
+            str(cp_path),
+            "--trace-dir",
+            str(hitl_trace_dir),
+            "--record",
+            str(hitl_trace_dir / "spans.jsonl"),
+        ],
+    )
+    assert collision_res.exit_code != 0
