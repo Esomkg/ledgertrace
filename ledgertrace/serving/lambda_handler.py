@@ -28,6 +28,9 @@ def dispatch_step_functions_task(
     task = str(event.get("ledgertrace_task", "")).strip()
 
     if task == "start_audit":
+        run_id = event.get("run_id")
+        if run_id is not None and store.load(str(run_id)) is not None:
+            raise ValueError(f"Audit run '{run_id}' already exists.")
         tracer = AuditTracer(
             trace_dir=cfg.resolved_trace_dir(),
             environment=cfg.environment,
