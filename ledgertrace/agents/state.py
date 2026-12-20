@@ -122,6 +122,7 @@ class AuditState(BaseModel):
 
     final_report: str | None = None
     error: str | None = None
+    version: int = 0
 
     created_at_utc: str = Field(default_factory=utc_now_iso)
     updated_at_utc: str = Field(default_factory=utc_now_iso)

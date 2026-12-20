@@ -213,3 +213,42 @@ def test_resume_rejects_mismatched_ledger_db(tmp_path: Path) -> None:
         AuditGraph(db_path=db_b, checkpoint_store=store).resume_run(crashed.run_id)
 
 
+def test_competing_hitl_reviews_cannot_overwrite_recorded_decision(
+    env_paths: tuple[Path, Path],
+) -> None:
+    db_path, cp_path = env_paths
+    store = SqliteCheckpointStore(cp_path)
+    graph = AuditGraph(db_path=db_path, checkpoint_store=store)
+
+    paused = graph.start_run(ein="36-4419208")
+    assert paused.status == "PAUSED_HITL"
+
+    # Simulate two reviewers loading the same paused snapshot concurrently
+    stale_snapshot = store.load(paused.run_id)
+    assert stale_snapshot is not None
+
+    # Reviewer A records APPROVE (and finalizes)
+    completed = graph.record_hitl_decision(
+        paused.run_id,
+        decision="APPROVE",
+        reviewer="reviewer-a",
+        auto_resume=True,
+    )
+    assert completed.status == "COMPLETED"
+
+    # Stale CAS save from Reviewer B fails cleanly instead of overwriting Reviewer A
+    with pytest.raises(ValueError, match="Concurrent modification conflict"):
+        store.save(stale_snapshot, expected_version=stale_snapshot.version)
+
+    # Second record_hitl_decision also rejected even if auto_resume=False on a new paused run
+    paused_2 = graph.start_run(ein="75-2901144")
+    graph.record_hitl_decision(
+        paused_2.run_id, decision="APPROVE", reviewer="reviewer-a", auto_resume=False
+    )
+    with pytest.raises(ValueError, match="already has an HITL decision"):
+        graph.record_hitl_decision(
+            paused_2.run_id, decision="REJECT", reviewer="reviewer-b", auto_resume=False
+        )
+
+
+

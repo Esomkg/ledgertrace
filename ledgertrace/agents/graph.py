@@ -125,13 +125,19 @@ class AuditGraph:
             raise ValueError(
                 f"Audit run '{run_id}' is in status '{state.status}', not 'PAUSED_HITL'."
             )
+        if state.hitl_decision is not None:
+            raise ValueError(
+                f"Audit run '{run_id}' already has an HITL decision recorded "
+                f"by '{state.hitl_decision.reviewer}'."
+            )
 
+        expected_version = state.version
         state.hitl_decision = HitlDecision(
             decision=normalized,  # type: ignore[arg-type]
             reviewer=reviewer,
             notes=notes,
         )
-        self.checkpoint_store.save(state)
+        self.checkpoint_store.save(state, expected_version=expected_version)
 
         if auto_resume:
             return self.resume_run(run_id)

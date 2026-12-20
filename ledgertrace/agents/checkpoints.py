@@ -13,7 +13,7 @@ from ledgertrace.agents.state import AuditState, utc_now_iso
 class CheckpointStore(Protocol):
     """Abstract checkpoint store (implemented by SQLite locally and DynamoDB on AWS)."""
 
-    def save(self, state: AuditState) -> None: ...
+    def save(self, state: AuditState, *, expected_version: int | None = None) -> None: ...
 
     def load(self, run_id: str) -> AuditState | None: ...
 
@@ -64,10 +64,18 @@ class SqliteCheckpointStore:
                     status TEXT NOT NULL,
                     current_node TEXT,
                     updated_at_utc TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 0,
                     state_json TEXT NOT NULL
                 )
                 """
             )
+            cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(audit_checkpoints)").fetchall()
+            }
+            if "version" not in cols:
+                conn.execute(
+                    "ALTER TABLE audit_checkpoints ADD COLUMN version INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_checkpoint_history (
@@ -81,32 +89,66 @@ class SqliteCheckpointStore:
                 """
             )
 
-    def save(self, state: AuditState) -> None:
-        state.updated_at_utc = utc_now_iso()
-        payload = state.model_dump_json()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO audit_checkpoints (
-                    run_id, ein, status, current_node, updated_at_utc, state_json
+    def save(self, state: AuditState, *, expected_version: int | None = None) -> None:
+        now = utc_now_iso()
+        next_version = (expected_version if expected_version is not None else state.version) + 1
+        candidate = state.model_copy(update={"updated_at_utc": now, "version": next_version})
+        payload = candidate.model_dump_json()
+
+        conn = self._connect()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            if expected_version is not None:
+                cursor = conn.execute(
+                    """
+                    UPDATE audit_checkpoints
+                    SET ein = ?, status = ?, current_node = ?,
+                        updated_at_utc = ?, version = ?, state_json = ?
+                    WHERE run_id = ? AND version = ?
+                    """,
+                    (
+                        candidate.ein,
+                        candidate.status,
+                        candidate.current_node,
+                        candidate.updated_at_utc,
+                        candidate.version,
+                        payload,
+                        candidate.run_id,
+                        expected_version,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    ein = excluded.ein,
-                    status = excluded.status,
-                    current_node = excluded.current_node,
-                    updated_at_utc = excluded.updated_at_utc,
-                    state_json = excluded.state_json
-                """,
-                (
-                    state.run_id,
-                    state.ein,
-                    state.status,
-                    state.current_node,
-                    state.updated_at_utc,
-                    payload,
-                ),
-            )
+                if cursor.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    raise ValueError(
+                        f"Concurrent modification conflict on run '{candidate.run_id}' "
+                        f"(expected version {expected_version})."
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO audit_checkpoints (
+                        run_id, ein, status, current_node, updated_at_utc, version, state_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        ein = excluded.ein,
+                        status = excluded.status,
+                        current_node = excluded.current_node,
+                        updated_at_utc = excluded.updated_at_utc,
+                        version = excluded.version,
+                        state_json = excluded.state_json
+                    """,
+                    (
+                        candidate.run_id,
+                        candidate.ein,
+                        candidate.status,
+                        candidate.current_node,
+                        candidate.updated_at_utc,
+                        candidate.version,
+                        payload,
+                    ),
+                )
             conn.execute(
                 """
                 INSERT INTO audit_checkpoint_history (
@@ -115,13 +157,22 @@ class SqliteCheckpointStore:
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (
-                    state.run_id,
-                    len(state.step_history),
-                    state.status,
-                    state.updated_at_utc,
+                    candidate.run_id,
+                    len(candidate.step_history),
+                    candidate.status,
+                    candidate.updated_at_utc,
                     payload,
                 ),
             )
+            conn.execute("COMMIT")
+            state.updated_at_utc = candidate.updated_at_utc
+            state.version = candidate.version
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def load(self, run_id: str) -> AuditState | None:
         with self._connect() as conn:
