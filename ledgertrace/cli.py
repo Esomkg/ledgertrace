@@ -407,20 +407,8 @@ def run_eval(
     with tempfile.TemporaryDirectory(prefix="ledgertrace_eval_db_") as tmp_dir:
         if seed_db and db_path is None:
             target_db = Path(tmp_dir) / "eval_filings.duckdb"
-            seed_filings_database(target_db)
         else:
             target_db = settings.resolved_db_path()
-            if seed_db:
-                if target_db.exists():
-                    raise typer.BadParameter(
-                        f"Refusing to overwrite existing ledger at '{target_db}' with `--seed`. "
-                        "Omit `--db-path` to seed an isolated temp ledger, or pass a new path."
-                    )
-                seed_filings_database(target_db)
-            elif not target_db.exists():
-                raise typer.BadParameter(
-                    f"DuckDB ledger not found at '{target_db}'. Run `ledgertrace seed` or pass `--seed`."
-                )
 
         resolved_db = target_db.resolve()
         for flag_name, out_path in (
@@ -437,6 +425,20 @@ def run_eval(
             and output_json.resolve() == output_card.resolve()
         ):
             raise typer.BadParameter("--output-json and --output-card must point to different files.")
+
+        if seed_db and db_path is None:
+            seed_filings_database(target_db)
+        elif seed_db:
+            if target_db.exists():
+                raise typer.BadParameter(
+                    f"Refusing to overwrite existing ledger at '{target_db}' with `--seed`. "
+                    "Omit `--db-path` to seed an isolated temp ledger, or pass a new path."
+                )
+            seed_filings_database(target_db)
+        elif not target_db.exists():
+            raise typer.BadParameter(
+                f"DuckDB ledger not found at '{target_db}'. Run `ledgertrace seed` or pass `--seed`."
+            )
 
         runner = TrajectoryEvalRunner(db_path=target_db, thresholds=thresholds)
         report = runner.run()

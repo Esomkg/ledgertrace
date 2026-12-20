@@ -270,11 +270,20 @@ def test_cli_eval_writes_artifacts_and_exits_nonzero_on_gate_failure(tmp_path: P
     )
     assert clobber_res.exit_code != 0
 
-    # Export path colliding with input DuckDB ledger must be rejected before writing
+    # Export path colliding with input DuckDB ledger must be rejected before seeding/writing
+    fresh_db = tmp_path / "never_created.duckdb"
     collision_res = runner.invoke(
         app,
-        ["eval", "--db-path", str(db_path), "--output-json", str(db_path), "--json"],
+        [
+            "eval",
+            "--db-path",
+            str(fresh_db),
+            "--seed",
+            "--output-json",
+            str(fresh_db),
+            "--json",
+        ],
     )
     assert collision_res.exit_code != 0
-    assert db_path.exists()
+    assert not fresh_db.exists()
 
