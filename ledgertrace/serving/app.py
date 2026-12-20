@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from ledgertrace.agents.checkpoints import CheckpointStore, SqliteCheckpointStore
@@ -35,6 +36,7 @@ from ledgertrace.sandbox.python_sandbox import PythonSandbox
 from ledgertrace.sandbox.sql_sandbox import SqlSandbox
 
 logger = logging.getLogger(__name__)
+_UI_INDEX_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 
 
 class StartAuditRequest(BaseModel):
@@ -219,6 +221,15 @@ def create_app(
                 raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header.")
 
     auth_deps = [Depends(_require_api_key)]
+
+    @api.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def ui_index() -> HTMLResponse:
+        if not _UI_INDEX_PATH.exists():
+            raise HTTPException(status_code=404, detail="Trajectory Inspector UI not found.")
+        return HTMLResponse(
+            content=_UI_INDEX_PATH.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @api.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
