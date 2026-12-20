@@ -206,3 +206,11 @@ def test_cli_eval_writes_artifacts_and_exits_nonzero_on_gate_failure(tmp_path: P
     assert fail_res.exit_code == 1
     fail_payload = json.loads(fail_res.stdout)
     assert fail_payload["passed"] is False
+
+    # Passing --seed against an existing ledger must refuse to overwrite it
+    clobber_res = runner.invoke(
+        app,
+        ["eval", "--db-path", str(db_path), "--seed", "--json"],
+    )
+    assert clobber_res.exit_code != 0
+

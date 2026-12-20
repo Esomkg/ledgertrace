@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from typing import Annotated
 
@@ -397,21 +398,32 @@ def run_eval(
 ) -> None:
     """Run the golden + red-team trajectory eval benchmark and enforce CI PR gate thresholds."""
     settings = _build_settings(db_path=db_path)
-    target_db = settings.resolved_db_path()
-    if seed_db:
-        seed_filings_database(target_db)
-    elif not target_db.exists():
-        raise typer.BadParameter(
-            f"DuckDB ledger not found at '{target_db}'. Run `ledgertrace seed` or pass `--seed`."
-        )
-
     thresholds = EvalGateThresholds(
         min_tool_f1=min_tool_f1,
         max_avg_cost_usd=max_avg_cost_usd,
         max_total_tokens=max_total_tokens,
     )
-    runner = TrajectoryEvalRunner(db_path=target_db, thresholds=thresholds)
-    report = runner.run()
+
+    with tempfile.TemporaryDirectory(prefix="ledgertrace_eval_db_") as tmp_dir:
+        if seed_db and db_path is None:
+            target_db = Path(tmp_dir) / "eval_filings.duckdb"
+            seed_filings_database(target_db)
+        else:
+            target_db = settings.resolved_db_path()
+            if seed_db:
+                if target_db.exists():
+                    raise typer.BadParameter(
+                        f"Refusing to overwrite existing ledger at '{target_db}' with `--seed`. "
+                        "Omit `--db-path` to seed an isolated temp ledger, or pass a new path."
+                    )
+                seed_filings_database(target_db)
+            elif not target_db.exists():
+                raise typer.BadParameter(
+                    f"DuckDB ledger not found at '{target_db}'. Run `ledgertrace seed` or pass `--seed`."
+                )
+
+        runner = TrajectoryEvalRunner(db_path=target_db, thresholds=thresholds)
+        report = runner.run()
 
     if output_json is not None:
         output_json.parent.mkdir(parents=True, exist_ok=True)
