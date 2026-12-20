@@ -18,6 +18,20 @@ from ledgertrace.agents.state import (
     NodeStepRecord,
     ToolCallRecord,
 )
+from ledgertrace.guardrails.policies import (
+    BudgetSnapshot,
+    GuardrailViolation,
+    PiiRedactor,
+    PromptInjectionDetector,
+    RuntimeCircuitBreaker,
+    ToolRbacPolicy,
+)
+from ledgertrace.replay.cassette import (
+    CassetteRecorder,
+    CassetteReplayer,
+    TraceCassette,
+    verify_replay_equivalence,
+)
 from ledgertrace.sandbox.python_sandbox import PythonSandbox
 from ledgertrace.sandbox.sql_sandbox import SqlSandbox
 from ledgertrace.verifiers.tax_rules import run_deterministic_audit
@@ -36,12 +50,27 @@ class AuditGraph:
         llm: AuditLLMProvider | None = None,
         sql_sandbox: SqlSandbox | None = None,
         python_sandbox: PythonSandbox | None = None,
+        rbac_policy: ToolRbacPolicy | None = None,
+        pii_redactor: PiiRedactor | None = None,
+        injection_detector: PromptInjectionDetector | None = None,
+        circuit_breaker: RuntimeCircuitBreaker | None = None,
+        recorder: CassetteRecorder | None = None,
+        replayer: CassetteReplayer | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.checkpoint_store = checkpoint_store
-        self.llm: AuditLLMProvider = llm or DeterministicAuditLLM()
+        self.replayer = replayer
+        self.recorder = recorder
+        self.llm: AuditLLMProvider = (
+            replayer if replayer is not None else (llm or DeterministicAuditLLM())
+        )
         self.sql_sandbox = sql_sandbox or SqlSandbox(self.db_path)
         self.python_sandbox = python_sandbox or PythonSandbox()
+        self.rbac_policy = rbac_policy or ToolRbacPolicy()
+        self.pii_redactor = pii_redactor or PiiRedactor()
+        self.injection_detector = injection_detector or PromptInjectionDetector()
+        self._breaker_template = circuit_breaker or RuntimeCircuitBreaker()
+        self._active_breaker: RuntimeCircuitBreaker = self._new_breaker()
 
         self._handlers: dict[NodeName, NodeHandler] = {
             "planner": self._run_planner,
@@ -53,6 +82,17 @@ class AuditGraph:
             "reporter": self._run_reporter,
         }
 
+    def _new_breaker(self, saved_snapshot: dict[str, Any] | None = None) -> RuntimeCircuitBreaker:
+        breaker = RuntimeCircuitBreaker(
+            max_tool_calls=self._breaker_template.max_tool_calls,
+            max_identical_tool_calls=self._breaker_template.max_identical_tool_calls,
+            max_tokens=self._breaker_template.max_tokens,
+            max_cost_usd=self._breaker_template.max_cost_usd,
+        )
+        if saved_snapshot:
+            breaker.snapshot = BudgetSnapshot.model_validate(saved_snapshot)
+        return breaker
+
     def start_run(
         self,
         *,
@@ -63,11 +103,15 @@ class AuditGraph:
     ) -> AuditState:
         """Create a new audit run, checkpoint initial state, and execute until completion or pause."""
         validated_ein = validate_ein_format(ein)
+        self.injection_detector.assert_safe(objective, field_name="objective")
+        redacted_objective, redactions = self.pii_redactor.redact_text(objective)
+        self._active_breaker = self._new_breaker()
         state = AuditState(
             run_id=run_id or f"audit-{uuid.uuid4().hex[:12]}",
             ein=validated_ein,
-            objective=objective,
+            objective=redacted_objective,
             ledger_db_path=str(self.db_path.resolve()),
+            pii_redactions=redactions,
             status="RUNNING",
         )
         self.checkpoint_store.save(state)
@@ -91,6 +135,7 @@ class AuditGraph:
             return state
 
         self._validate_ledger_match(state)
+        self._active_breaker = self._new_breaker(state.budget_snapshot)
 
         state.status = "RUNNING"
         state.error = None
@@ -135,6 +180,11 @@ class AuditGraph:
             )
         if auto_resume:
             self._validate_ledger_match(state)
+        if notes:
+            self.injection_detector.assert_safe(notes, field_name="hitl_notes")
+            notes, note_redactions = self.pii_redactor.redact_text(notes)
+            for k, v in note_redactions.items():
+                state.pii_redactions[k] = state.pii_redactions.get(k, 0) + v
 
         expected_version = state.version
         state.hitl_decision = HitlDecision(
@@ -212,6 +262,9 @@ class AuditGraph:
                 state.status = "FAILED"
                 state.current_node = node
                 state.error = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, GuardrailViolation):
+                    state.guardrail_events.append(f"{exc.category}:{exc.rule_id}@{node}")
+                state.budget_snapshot = self._active_breaker.snapshot.model_dump()
                 state.step_history.append(
                     NodeStepRecord(
                         step_index=len(state.step_history),
@@ -237,6 +290,20 @@ class AuditGraph:
 
     def _run_planner(self, state: AuditState) -> str:
         plan = self.llm.plan_audit(ein=state.ein, objective=state.objective)
+        self._active_breaker.check_and_record_llm_usage(
+            prompt_tokens=max(1, len(state.objective) // 4),
+            completion_tokens=max(1, len(plan.model_dump_json()) // 4),
+            cost_usd=0.0,
+        )
+        state.budget_snapshot = self._active_breaker.snapshot.model_dump()
+        if self.recorder is not None:
+            self.recorder.record(
+                kind="llm",
+                node="planner",
+                operation="plan_audit",
+                input_payload={"ein": state.ein, "objective": state.objective},
+                output_payload=plan.model_dump(),
+            )
         state.plan = plan
         return f"Planned {len(plan.sql_queries)} SQL queries and 1 Python reconciliation script."
 
@@ -246,7 +313,25 @@ class AuditGraph:
         results = []
         total_rows = 0
         for idx, query in enumerate(state.plan.sql_queries):
-            res = self.sql_sandbox.execute(query)
+            self.rbac_policy.authorize(node="sql_analyst", tool_name="sql_sandbox")
+            self._active_breaker.check_and_record_tool_call(
+                node="sql_analyst",
+                tool_name="sql_sandbox",
+                tool_input={"sql": query},
+            )
+            state.budget_snapshot = self._active_breaker.snapshot.model_dump()
+            if self.replayer is not None:
+                res = self.replayer.replay_sql(query_index=idx, sql=query)
+            else:
+                res = self.sql_sandbox.execute(query)
+            if self.recorder is not None:
+                self.recorder.record(
+                    kind="tool",
+                    node="sql_analyst",
+                    operation="sql_sandbox",
+                    input_payload={"query_index": idx, "sql": query},
+                    output_payload=res.model_dump(),
+                )
             results.append(res)
             total_rows += res.row_count
             truncation_error = (
@@ -280,12 +365,33 @@ class AuditGraph:
     def _run_python_analyst(self, state: AuditState) -> str:
         if state.plan is None:
             raise RuntimeError("Planner must run before python_analyst.")
+        self.rbac_policy.authorize(node="python_analyst", tool_name="python_sandbox")
         context: dict[str, Any] = {
             "form_990_filings": state.sql_results[0].rows if len(state.sql_results) > 0 else [],
             "federal_grants": state.sql_results[1].rows if len(state.sql_results) > 1 else [],
             "payroll_tax_filings": state.sql_results[2].rows if len(state.sql_results) > 2 else [],
         }
-        res = self.python_sandbox.execute(state.plan.python_analysis_code, context=context)
+        self._active_breaker.check_and_record_tool_call(
+            node="python_analyst",
+            tool_name="python_sandbox",
+            tool_input={"code": state.plan.python_analysis_code, "context": context},
+        )
+        state.budget_snapshot = self._active_breaker.snapshot.model_dump()
+        if self.replayer is not None:
+            res = self.replayer.replay_python(
+                code=state.plan.python_analysis_code,
+                context=context,
+            )
+        else:
+            res = self.python_sandbox.execute(state.plan.python_analysis_code, context=context)
+        if self.recorder is not None:
+            self.recorder.record(
+                kind="tool",
+                node="python_analyst",
+                operation="python_sandbox",
+                input_payload={"code": state.plan.python_analysis_code, "context": context},
+                output_payload=res.model_dump(),
+            )
         state.python_result = res
         state.tool_calls.append(
             ToolCallRecord(
@@ -303,9 +409,27 @@ class AuditGraph:
         return f"Python sandbox reconciliation completed: {res.result}"
 
     def _run_verifier(self, state: AuditState) -> str:
+        self.rbac_policy.authorize(node="verifier", tool_name="deterministic_tax_verifier")
+        self._active_breaker.check_and_record_tool_call(
+            node="verifier",
+            tool_name="deterministic_tax_verifier",
+            tool_input={"ein": state.ein},
+        )
+        state.budget_snapshot = self._active_breaker.snapshot.model_dump()
         start = time.perf_counter()
-        report = run_deterministic_audit(self.db_path, ein=state.ein)
+        if self.replayer is not None:
+            report = self.replayer.replay_verifier(ein=state.ein)
+        else:
+            report = run_deterministic_audit(self.db_path, ein=state.ein)
         duration_ms = round((time.perf_counter() - start) * 1000, 3)
+        if self.recorder is not None:
+            self.recorder.record(
+                kind="tool",
+                node="verifier",
+                operation="deterministic_tax_verifier",
+                input_payload={"ein": state.ein},
+                output_payload=report.model_dump(),
+            )
         state.verification_report = report
         state.tool_calls.append(
             ToolCallRecord(
@@ -328,6 +452,28 @@ class AuditGraph:
 
     def _run_critic(self, state: AuditState) -> str:
         assessment = self.llm.critique_audit(state)
+        self._active_breaker.check_and_record_llm_usage(
+            prompt_tokens=120,
+            completion_tokens=max(1, len(assessment.model_dump_json()) // 4),
+            cost_usd=0.0,
+        )
+        state.budget_snapshot = self._active_breaker.snapshot.model_dump()
+        if self.recorder is not None:
+            self.recorder.record(
+                kind="llm",
+                node="critic",
+                operation="critique_audit",
+                input_payload={
+                    "ein": state.ein,
+                    "python_result": state.python_result.result if state.python_result else None,
+                    "verification_failed_checks": (
+                        state.verification_report.failed_checks
+                        if state.verification_report
+                        else None
+                    ),
+                },
+                output_payload=assessment.model_dump(),
+            )
         state.critic_assessment = assessment
         state.hitl_required = assessment.hitl_required
         state.hitl_reason = assessment.summary if assessment.hitl_required else None
@@ -344,5 +490,49 @@ class AuditGraph:
         )
 
     def _run_reporter(self, state: AuditState) -> str:
-        state.final_report = self.llm.synthesize_report(state)
+        report = self.llm.synthesize_report(state)
+        self._active_breaker.check_and_record_llm_usage(
+            prompt_tokens=180,
+            completion_tokens=max(1, len(report) // 4),
+            cost_usd=0.0,
+        )
+        state.budget_snapshot = self._active_breaker.snapshot.model_dump()
+        if self.recorder is not None:
+            self.recorder.record(
+                kind="llm",
+                node="reporter",
+                operation="synthesize_report",
+                input_payload={
+                    "ein": state.ein,
+                    "objective": state.objective,
+                    "hitl_decision": (
+                        state.hitl_decision.decision if state.hitl_decision is not None else None
+                    ),
+                },
+                output_payload={"report": report},
+            )
+        state.final_report = report
         return f"Synthesized final audit report ({len(state.final_report)} chars)."
+
+    @classmethod
+    def replay_cassette(
+        cls,
+        cassette_path: Path,
+        *,
+        checkpoint_store: CheckpointStore,
+    ) -> tuple[AuditState, dict[str, Any]]:
+        """Replay a recorded TraceCassette offline with zero live DB, subprocess, or LLM calls."""
+        cassette = TraceCassette.load(cassette_path)
+        replayer = CassetteReplayer(cassette)
+        graph = cls(
+            db_path=Path("/dev/null"),
+            checkpoint_store=checkpoint_store,
+            replayer=replayer,
+        )
+        state = graph.start_run(
+            ein=cassette.ein,
+            objective=cassette.objective,
+            run_id=f"replay-{cassette.run_id}-{uuid.uuid4().hex[:6]}",
+        )
+        equivalence = verify_replay_equivalence(cassette, state, replayer)
+        return state, equivalence
