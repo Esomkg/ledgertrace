@@ -451,3 +451,27 @@ def test_review_edge_cases_sfn_s3_blank_run_id_unicode_key_and_line_sep(tmp_path
     sep_traces = cold_client.get("/traces", params={"run_id": "run\u2028sep"})
     assert sep_traces.status_code == 200
     assert len(sep_traces.json()) == 1
+
+
+def test_trajectory_inspector_ui_served_at_root(tmp_path: Path) -> None:
+    cfg = LedgerTraceSettings(
+        environment="test",
+        data_dir=tmp_path / "ui_data",
+        ledger_db_path=tmp_path / "filings.duckdb",
+        checkpoint_db_path=tmp_path / "ui_cp.db",
+        trace_dir=tmp_path / "ui_traces",
+        api_key="ui-test-key",
+    )
+    client = TestClient(create_app(settings=cfg))
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+    assert resp.headers.get("cache-control") == "no-store"
+    assert "LedgerTrace" in resp.text
+    assert "Trajectory Inspector" in resp.text
+    assert "Human-in-the-Loop Approval Required" in resp.text
+
+    # Protected API routes remain locked behind X-API-Key.
+    assert client.get("/filings").status_code == 401
+    assert client.get("/filings", headers={"X-API-Key": "ui-test-key"}).status_code == 200
