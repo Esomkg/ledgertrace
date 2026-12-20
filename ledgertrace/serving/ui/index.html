@@ -614,6 +614,7 @@
 
     async function loadFilings() {
       const sel = document.getElementById("einSelect");
+      const previousEin = sel.value;
       try {
         const data = await apiFetch("/filings");
         sel.innerHTML = "";
@@ -624,6 +625,9 @@
           opt.textContent = `${f.ein} — ${f.org_name} (FY${f.fiscal_year}, Rev $${rev})`;
           sel.appendChild(opt);
         });
+        if (previousEin && Array.from(sel.options).some(o => o.value === previousEin)) {
+          sel.value = previousEin;
+        }
       } catch (err) {
         showNotice("auditNotice", "Could not load filings: " + err.message, "error");
       }
