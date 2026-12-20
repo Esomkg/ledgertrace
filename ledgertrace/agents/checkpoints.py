@@ -30,13 +30,19 @@ class SqliteCheckpointStore:
 
     @staticmethod
     def _create_private_if_missing(path: Path) -> None:
-        if os.name != "posix" or path.exists():
+        if os.name != "posix":
             return
+        if path.is_symlink():
+            raise ValueError(f"Checkpoint database path cannot be a symlink: {path}")
+        if path.exists():
+            return
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            fd = os.open(str(path), flags, 0o600)
             os.close(fd)
         except FileExistsError:
-            pass
+            if path.is_symlink():
+                raise ValueError(f"Checkpoint database path cannot be a symlink: {path}") from None
 
     def _restrict_sqlite_files(self) -> None:
         if os.name != "posix":

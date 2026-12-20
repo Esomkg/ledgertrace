@@ -205,6 +205,12 @@ def test_checkpoint_db_created_with_owner_only_permissions(tmp_path: Path) -> No
         SqliteCheckpointStore(other_file)
     assert stat.S_IMODE(other_file.stat().st_mode) == 0o644
 
+    # Dangling symlink must be rejected instead of creating a target with default umask
+    dangling = tmp_path / "dangling_cp.db"
+    dangling.symlink_to(tmp_path / "nonexistent_target.db")
+    with pytest.raises(ValueError, match="symlink"):
+        SqliteCheckpointStore(dangling)
+
 
 def test_resume_rejects_mismatched_ledger_db(tmp_path: Path) -> None:
     db_a = tmp_path / "ledger_a.duckdb"
