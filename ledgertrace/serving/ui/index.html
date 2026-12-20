@@ -747,8 +747,9 @@
         return `<div class="${cls}">${esc(n.label)}</div>`;
       }).join("");
 
-      const tokens = state.budget_usage ? (state.budget_usage.total_tokens || 0) : 0;
-      const cost = state.budget_usage ? Number(state.budget_usage.estimated_cost_usd || 0) : 0;
+      const budget = state.budget_snapshot || {};
+      const tokens = Number(budget.total_tokens || 0);
+      const cost = Number(budget.estimated_cost_usd || 0);
       document.getElementById("kpiTools").textContent = (state.tool_calls || []).length;
       document.getElementById("kpiTokens").textContent = tokens.toLocaleString("en-US");
       document.getElementById("kpiCost").textContent = `$${cost.toFixed(4)}`;
@@ -758,9 +759,22 @@
       clearNotice("hitlNotice");
       if (state.status === "PAUSED_HITL") {
         hitlBox.classList.remove("hidden");
-        const critique = state.critique || {};
-        document.getElementById("hitlReason").textContent =
-          critique.hitl_reason || "Critic flagged high-severity compliance anomalies requiring human sign-off.";
+        const reasonParts = [];
+        if (state.hitl_reason) reasonParts.push(state.hitl_reason);
+        const assessment = state.critic_assessment || {};
+        if (assessment.summary && !reasonParts.includes(assessment.summary)) {
+          reasonParts.push(assessment.summary);
+        }
+        const findings = (state.verification_report && state.verification_report.findings) || [];
+        const failedRules = findings.filter(f => !f.passed);
+        const reasonEl = document.getElementById("hitlReason");
+        const summaryHtml = esc(
+          reasonParts.join(" — ") || "High-severity compliance anomalies require human sign-off."
+        );
+        const rulesHtml = failedRules.length
+          ? `<ul style="margin:6px 0 0 18px; padding:0;">${failedRules.map(f => `<li><span class="mono">${esc(f.rule_id)}</span> (${esc(f.severity)}): ${esc(f.message)}</li>`).join("")}</ul>`
+          : "";
+        reasonEl.innerHTML = summaryHtml + rulesHtml;
       } else {
         hitlBox.classList.add("hidden");
       }
