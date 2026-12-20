@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 from pathlib import Path
 
@@ -195,6 +196,14 @@ def test_checkpoint_db_created_with_owner_only_permissions(tmp_path: Path) -> No
     SqliteCheckpointStore(cp_path)
     mode = stat.S_IMODE(cp_path.stat().st_mode)
     assert mode == 0o600
+
+    # Pointing SqliteCheckpointStore at a non-SQLite file must not alter its permissions
+    other_file = tmp_path / "shared_ledger.duckdb"
+    other_file.write_bytes(b"NOT_A_SQLITE_FILE")
+    os.chmod(other_file, 0o644)
+    with pytest.raises(sqlite3.DatabaseError):
+        SqliteCheckpointStore(other_file)
+    assert stat.S_IMODE(other_file.stat().st_mode) == 0o644
 
 
 def test_resume_rejects_mismatched_ledger_db(tmp_path: Path) -> None:

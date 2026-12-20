@@ -26,18 +26,17 @@ class SqliteCheckpointStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_private_file(self.db_path)
         self._init_schema()
-        self._restrict_sqlite_files()
 
     @staticmethod
-    def _ensure_private_file(path: Path) -> None:
-        if os.name != "posix":
+    def _create_private_if_missing(path: Path) -> None:
+        if os.name != "posix" or path.exists():
             return
-        if not path.exists():
-            fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
             os.close(fd)
-        os.chmod(path, 0o600)
+        except FileExistsError:
+            pass
 
     def _restrict_sqlite_files(self) -> None:
         if os.name != "posix":
@@ -48,9 +47,13 @@ class SqliteCheckpointStore:
                 os.chmod(candidate, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
-        self._ensure_private_file(self.db_path)
+        self._create_private_if_missing(self.db_path)
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            conn.close()
+            raise
         self._restrict_sqlite_files()
         return conn
 
