@@ -383,3 +383,71 @@ def test_s3_trace_isolation_and_cold_worker_lookup(tmp_path: Path) -> None:
     traces_b = worker2.get("/traces?run_id=run-s3-b")
     assert traces_b.status_code == 200
     assert len(traces_b.json()) == 2
+
+
+def test_review_edge_cases_sfn_s3_blank_run_id_unicode_key_and_line_sep(tmp_path: Path) -> None:
+    fake_s3 = FakeS3Client()
+    sfn_cfg = LedgerTraceSettings(
+        environment="test",
+        data_dir=tmp_path / "sfn_data",
+        ledger_db_path=tmp_path / "filings.duckdb",
+        checkpoint_db_path=tmp_path / "checkpoints.db",
+        trace_dir=tmp_path / "sfn_traces",
+        trace_s3_bucket="ledgertrace-test-traces",
+    )
+    out = dispatch_step_functions_task(
+        {"ledgertrace_task": "start_audit", "ein": "13-1624100", "run_id": "sfn-s3-1"},
+        settings=sfn_cfg,
+        s3_client=fake_s3,
+    )
+    assert out["status"] == "COMPLETED"
+    assert any("/sfn-s3-1/" in key for (_, key) in fake_s3.objects)
+
+    # Blank run_id normalizes to None and auto-generates an ID; non-ASCII API key does not 500.
+    unicode_cfg = LedgerTraceSettings(
+        environment="test",
+        data_dir=tmp_path / "u_data",
+        ledger_db_path=tmp_path / "filings.duckdb",
+        checkpoint_db_path=tmp_path / "u_cp.db",
+        trace_dir=tmp_path / "u_empty_traces",
+        trace_s3_bucket="ledgertrace-test-traces",
+        api_key="cl\u00e9-secr\u00e8te",
+    )
+    client = TestClient(create_app(settings=unicode_cfg, s3_client=fake_s3))
+    assert client.get("/audits", headers={"X-API-Key": "wrong"}).status_code == 401
+
+    blank_cfg = LedgerTraceSettings(
+        environment="test",
+        data_dir=tmp_path / "b_data",
+        ledger_db_path=tmp_path / "filings.duckdb",
+        checkpoint_db_path=tmp_path / "b_cp.db",
+        trace_dir=tmp_path / "b_empty_traces",
+        trace_s3_bucket="ledgertrace-test-traces",
+    )
+    blank_client = TestClient(create_app(settings=blank_cfg, s3_client=fake_s3))
+    blank_resp = blank_client.post("/audits", json={"ein": "13-1624100", "run_id": "   "})
+    assert blank_resp.status_code == 200
+    assert blank_resp.json()["run_id"].strip() != ""
+
+    # Unicode line separator (\u2028) inside JSONL does not break _load_s3_spans.
+    sep_resp = blank_client.post(
+        "/audits",
+        json={"ein": "13-1624100", "run_id": "run\u2028sep"},
+    )
+    assert sep_resp.status_code == 200
+    cold_client = TestClient(
+        create_app(
+            settings=LedgerTraceSettings(
+                environment="test",
+                data_dir=tmp_path / "c_data",
+                ledger_db_path=tmp_path / "filings.duckdb",
+                checkpoint_db_path=tmp_path / "c_cp.db",
+                trace_dir=tmp_path / "c_empty_traces",
+                trace_s3_bucket="ledgertrace-test-traces",
+            ),
+            s3_client=fake_s3,
+        )
+    )
+    sep_traces = cold_client.get("/traces", params={"run_id": "run\u2028sep"})
+    assert sep_traces.status_code == 200
+    assert len(sep_traces.json()) == 1
