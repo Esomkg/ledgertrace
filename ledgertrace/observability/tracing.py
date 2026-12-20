@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -110,6 +111,28 @@ class TraceSummary(BaseModel):
     tool_calls: int = 0
 
 
+def _append_private_lines(path: Path, lines: Sequence[str]) -> None:
+    """Append lines to a file created and maintained with owner-only (0600) permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    fh = None
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        if fh is None:
+            os.close(fd)
+        raise
+    with fh:
+        for line in lines:
+            fh.write(line + "\n")
+        fh.flush()
+
+
 class JsonlSpanExporter(SpanExporter):
     """OpenTelemetry SpanExporter that stores spans in memory and optionally appends to JSONL."""
 
@@ -123,11 +146,10 @@ class JsonlSpanExporter(SpanExporter):
         with self._lock:
             self._records.extend(records)
             if self.output_path is not None:
-                self.output_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.output_path.open("a", encoding="utf-8") as fh:
-                    for record in records:
-                        fh.write(record.model_dump_json() + "\n")
-                    fh.flush()
+                _append_private_lines(
+                    self.output_path,
+                    [record.model_dump_json() for record in records],
+                )
         return SpanExportResult.SUCCESS
 
     def shutdown(self) -> None:
@@ -348,10 +370,7 @@ class AuditTracer:
         with self._emf_lock:
             self._emf_records.append(payload)
             if self.emf_path is not None:
-                self.emf_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.emf_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(payload) + "\n")
-                    fh.flush()
+                _append_private_lines(self.emf_path, [json.dumps(payload)])
         if self.emit_emf_to_stdout:
             print(json.dumps(payload), file=sys.stdout, flush=True)
         return payload
