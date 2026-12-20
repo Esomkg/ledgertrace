@@ -156,15 +156,19 @@ class CassetteRecorder:
         return entry
 
     def finalize(self, state: AuditState, *, provider_name: str) -> TraceCassette:
+        redacted_report: str | None = None
+        if state.final_report is not None:
+            redacted_report, _ = self.redactor.redact_text(state.final_report)
+        redacted_objective, _ = self.redactor.redact_text(state.objective)
         report_hash = (
-            hashlib.sha256(state.final_report.encode("utf-8")).hexdigest()
-            if state.final_report is not None
+            hashlib.sha256(redacted_report.encode("utf-8")).hexdigest()
+            if redacted_report is not None
             else None
         )
         cassette = TraceCassette(
             run_id=state.run_id,
             ein=state.ein,
-            objective=state.objective,
+            objective=redacted_objective,
             provider_name=provider_name,
             final_status=state.status,
             final_report_sha256=report_hash,

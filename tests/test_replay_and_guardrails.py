@@ -248,3 +248,33 @@ def test_cli_record_and_replay_end_to_end(
     assert rep_res.exit_code == 0
     payload = json.loads(rep_res.stdout)
     assert payload["equivalence"]["exact_match"] is True
+
+
+def test_redacted_report_replays_with_exact_match(
+    env_paths: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    db_path, cp_path = env_paths
+    cassette_path = tmp_path / "redacted_report.cassette.json"
+    store = SqliteCheckpointStore(cp_path)
+    recorder = CassetteRecorder()
+
+    class ReportWithEmailLLM(DeterministicAuditLLM):
+        def synthesize_report(self, state):  # type: ignore[no-untyped-def]
+            return super().synthesize_report(state) + "\nContact: auditor@treasury.gov\n"
+
+    graph = AuditGraph(
+        db_path=db_path,
+        checkpoint_store=store,
+        llm=ReportWithEmailLLM(),
+        recorder=recorder,
+    )
+    state = graph.start_run(ein="13-1624100")
+    assert state.status == "COMPLETED"
+    recorder.finalize(state, provider_name=graph.llm.provider_name).save(cassette_path)
+
+    replayed, eq = AuditGraph.replay_cassette(cassette_path, checkpoint_store=store)
+    assert eq["exact_match"] is True
+    assert "auditor@treasury.gov" not in (replayed.final_report or "")
+    assert "[REDACTED_EMAIL]" in (replayed.final_report or "")
+
