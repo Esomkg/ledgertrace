@@ -197,12 +197,17 @@ def audit(
 
     if as_json:
         typer.echo(state.model_dump_json(indent=2))
+        if state.status == "FAILED":
+            raise typer.Exit(code=1)
         return
 
     console.print(
         f"[bold]Run:[/bold] {state.run_id} | [bold]EIN:[/bold] {state.ein} | "
         f"[bold]Status:[/bold] {state.status} | [bold]Nodes:[/bold] {len(state.completed_nodes)}/7"
     )
+    if state.status == "FAILED":
+        console.print(f"[red]Audit Failed:[/red] {state.error}")
+        raise typer.Exit(code=1)
     if state.status == "PAUSED_HITL":
         console.print(f"[yellow]HITL Pause:[/yellow] {state.hitl_reason}")
         console.print(
@@ -234,8 +239,13 @@ def approve(
     )
     if as_json:
         typer.echo(state.model_dump_json(indent=2))
+        if state.status == "FAILED":
+            raise typer.Exit(code=1)
         return
 
+    if state.status == "FAILED":
+        console.print(f"[red]Audit Failed:[/red] {state.error}")
+        raise typer.Exit(code=1)
     console.print(f"[green]Resumed {state.run_id} -> {state.status}[/green]")
     if state.final_report:
         console.print(state.final_report)
@@ -254,7 +264,12 @@ def resume(
     state = graph.resume_run(run_id)
     if as_json:
         typer.echo(state.model_dump_json(indent=2))
+        if state.status == "FAILED":
+            raise typer.Exit(code=1)
         return
+    if state.status == "FAILED":
+        console.print(f"[red]Audit Failed:[/red] {state.error}")
+        raise typer.Exit(code=1)
     console.print(f"[bold]Run:[/bold] {state.run_id} | [bold]Status:[/bold] {state.status}")
 
 

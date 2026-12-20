@@ -281,5 +281,41 @@ def test_final_checkpoint_save_failure_does_not_strand_audit_on_resume(
     assert resumed.completed_nodes == list(DAG_NODES)
 
 
+def test_cli_audit_and_resume_exit_nonzero_on_failed_run(env_paths: tuple[Path, Path]) -> None:
+    db_path, cp_path = env_paths
+
+    failed_res = runner.invoke(
+        app,
+        [
+            "audit",
+            "--ein",
+            "99-9999999",
+            "--db-path",
+            str(db_path),
+            "--checkpoint-path",
+            str(cp_path),
+            "--json",
+        ],
+    )
+    assert failed_res.exit_code == 1
+    payload = json.loads(failed_res.stdout)
+    assert payload["status"] == "FAILED"
+
+    resume_res = runner.invoke(
+        app,
+        [
+            "resume",
+            payload["run_id"],
+            "--db-path",
+            str(db_path),
+            "--checkpoint-path",
+            str(cp_path),
+            "--json",
+        ],
+    )
+    assert resume_res.exit_code == 1
+
+
+
 
 
