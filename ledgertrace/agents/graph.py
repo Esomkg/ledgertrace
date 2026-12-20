@@ -155,6 +155,7 @@ class AuditGraph:
 
             state.current_node = node
             step_start = time.perf_counter()
+            marked_complete = False
 
             try:
                 if fail_at_node == node:
@@ -178,6 +179,7 @@ class AuditGraph:
                     return state
 
                 state.completed_nodes.append(node)
+                marked_complete = True
                 state.step_history.append(
                     NodeStepRecord(
                         step_index=len(state.step_history),
@@ -199,8 +201,11 @@ class AuditGraph:
 
                 self.checkpoint_store.save(state)
             except Exception as exc:
+                if marked_complete and node in state.completed_nodes:
+                    state.completed_nodes.remove(node)
                 duration_ms = round((time.perf_counter() - step_start) * 1000, 3)
                 state.status = "FAILED"
+                state.current_node = node
                 state.error = f"{type(exc).__name__}: {exc}"
                 state.step_history.append(
                     NodeStepRecord(
@@ -213,6 +218,15 @@ class AuditGraph:
                 )
                 self.checkpoint_store.save(state)
                 return state
+
+        if all(n in state.completed_nodes for n in DAG_NODES) and state.status == "RUNNING":
+            state.status = (
+                "REJECTED_HITL"
+                if state.hitl_decision is not None and state.hitl_decision.decision == "REJECT"
+                else "COMPLETED"
+            )
+            state.current_node = None
+            self.checkpoint_store.save(state)
 
         return state
 

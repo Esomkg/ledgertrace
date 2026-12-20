@@ -251,4 +251,35 @@ def test_competing_hitl_reviews_cannot_overwrite_recorded_decision(
         )
 
 
+def test_final_checkpoint_save_failure_does_not_strand_audit_on_resume(
+    env_paths: tuple[Path, Path],
+) -> None:
+    db_path, cp_path = env_paths
+    inner = SqliteCheckpointStore(cp_path)
+    failed_once = {"triggered": False}
+
+    class FlakyFinalCheckpointStore:
+        def save(self, state, *, expected_version=None):  # type: ignore[no-untyped-def]
+            if state.status == "COMPLETED" and not failed_once["triggered"]:
+                failed_once["triggered"] = True
+                raise OSError("Simulated transient checkpoint disk failure")
+            inner.save(state, expected_version=expected_version)
+
+        def load(self, run_id: str):  # type: ignore[no-untyped-def]
+            return inner.load(run_id)
+
+        def list_runs(self, *, limit: int = 50):  # type: ignore[no-untyped-def]
+            return inner.list_runs(limit=limit)
+
+    graph = AuditGraph(db_path=db_path, checkpoint_store=FlakyFinalCheckpointStore())
+    failed = graph.start_run(ein="13-1624100")
+    assert failed.status == "FAILED"
+    assert "reporter" not in failed.completed_nodes
+
+    resumed = graph.resume_run(failed.run_id)
+    assert resumed.status == "COMPLETED"
+    assert resumed.completed_nodes == list(DAG_NODES)
+
+
+
 
