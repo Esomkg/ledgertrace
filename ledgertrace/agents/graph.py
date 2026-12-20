@@ -26,6 +26,7 @@ from ledgertrace.guardrails.policies import (
     RuntimeCircuitBreaker,
     ToolRbacPolicy,
 )
+from ledgertrace.observability.tracing import AuditTracer
 from ledgertrace.replay.cassette import (
     CassetteRecorder,
     CassetteReplayer,
@@ -56,11 +57,13 @@ class AuditGraph:
         circuit_breaker: RuntimeCircuitBreaker | None = None,
         recorder: CassetteRecorder | None = None,
         replayer: CassetteReplayer | None = None,
+        tracer: AuditTracer | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.checkpoint_store = checkpoint_store
         self.replayer = replayer
         self.recorder = recorder
+        self.tracer = tracer or AuditTracer(retain_in_memory=False)
         self.llm: AuditLLMProvider = (
             replayer if replayer is not None else (llm or DeterministicAuditLLM())
         )
@@ -106,16 +109,30 @@ class AuditGraph:
         self.injection_detector.assert_safe(objective, field_name="objective")
         redacted_objective, redactions = self.pii_redactor.redact_text(objective)
         self._active_breaker = self._new_breaker()
-        state = AuditState(
-            run_id=run_id or f"audit-{uuid.uuid4().hex[:12]}",
+        resolved_run_id = run_id or f"audit-{uuid.uuid4().hex[:12]}"
+        run_start = time.perf_counter()
+        with self.tracer.start_audit_span(
+            run_id=resolved_run_id,
             ein=validated_ein,
-            objective=redacted_objective,
-            ledger_db_path=str(self.db_path.resolve()),
-            pii_redactions=redactions,
-            status="RUNNING",
-        )
-        self.checkpoint_store.save(state)
-        return self._execute_from_state(state, fail_at_node=fail_at_node)
+            operation="start_run",
+        ) as (root_span, trace_id):
+            state = AuditState(
+                run_id=resolved_run_id,
+                ein=validated_ein,
+                objective=redacted_objective,
+                ledger_db_path=str(self.db_path.resolve()),
+                pii_redactions=redactions,
+                trace_id=trace_id,
+                status="RUNNING",
+            )
+            self.checkpoint_store.save(state)
+            result = self._execute_from_state(state, fail_at_node=fail_at_node)
+            self.tracer.finalize_audit_span(root_span, result)
+            self.tracer.record_emf(
+                result,
+                duration_ms=round((time.perf_counter() - run_start) * 1000, 3),
+            )
+            return result
 
     def resume_run(
         self,
@@ -137,10 +154,25 @@ class AuditGraph:
         self._validate_ledger_match(state)
         self._active_breaker = self._new_breaker(state.budget_snapshot)
 
-        state.status = "RUNNING"
-        state.error = None
-        self.checkpoint_store.save(state)
-        return self._execute_from_state(state, fail_at_node=fail_at_node)
+        run_start = time.perf_counter()
+        with self.tracer.start_audit_span(
+            run_id=state.run_id,
+            ein=state.ein,
+            operation="resume_run",
+        ) as (root_span, trace_id):
+            if state.trace_id is not None:
+                root_span.set_attribute("audit.previous_trace_id", state.trace_id)
+            state.trace_id = trace_id
+            state.status = "RUNNING"
+            state.error = None
+            self.checkpoint_store.save(state)
+            result = self._execute_from_state(state, fail_at_node=fail_at_node)
+            self.tracer.finalize_audit_span(root_span, result)
+            self.tracer.record_emf(
+                result,
+                duration_ms=round((time.perf_counter() - run_start) * 1000, 3),
+            )
+            return result
 
     def _validate_ledger_match(self, state: AuditState) -> None:
         if (
@@ -216,70 +248,86 @@ class AuditGraph:
             step_start = time.perf_counter()
             marked_complete = False
 
-            try:
-                if fail_at_node == node:
-                    raise RuntimeError(f"Simulated crash injected at node '{node}'.")
+            with self.tracer.start_node_span(run_id=state.run_id, node=node) as node_span:
+                try:
+                    if fail_at_node == node:
+                        raise RuntimeError(f"Simulated crash injected at node '{node}'.")
 
-                summary = self._handlers[node](state)
-                duration_ms = round((time.perf_counter() - step_start) * 1000, 3)
+                    summary = self._handlers[node](state)
+                    duration_ms = round((time.perf_counter() - step_start) * 1000, 3)
+                    node_span.set_attribute("audit.node.duration_ms", duration_ms)
 
-                if node == "hitl_gate" and state.hitl_required and state.hitl_decision is None:
-                    state.status = "PAUSED_HITL"
+                    if node == "hitl_gate" and state.hitl_required and state.hitl_decision is None:
+                        state.status = "PAUSED_HITL"
+                        node_span.set_attribute("audit.node.status", "PAUSED_HITL")
+                        state.step_history.append(
+                            NodeStepRecord(
+                                step_index=len(state.step_history),
+                                node=node,
+                                status="PAUSED_HITL",
+                                duration_ms=duration_ms,
+                                summary=summary,
+                            )
+                        )
+                        self.checkpoint_store.save(state)
+                        return state
+
+                    state.completed_nodes.append(node)
+                    marked_complete = True
+                    node_span.set_attribute("audit.node.status", "COMPLETED")
                     state.step_history.append(
                         NodeStepRecord(
                             step_index=len(state.step_history),
                             node=node,
-                            status="PAUSED_HITL",
+                            status="COMPLETED",
                             duration_ms=duration_ms,
                             summary=summary,
                         )
                     )
+                    if node == "reporter":
+                        if (
+                            state.hitl_decision is not None
+                            and state.hitl_decision.decision == "REJECT"
+                        ):
+                            state.status = "REJECTED_HITL"
+                        else:
+                            state.status = "COMPLETED"
+                        state.current_node = None
+
+                    self.checkpoint_store.save(state)
+                except Exception as exc:
+                    if marked_complete and node in state.completed_nodes:
+                        state.completed_nodes.remove(node)
+                    duration_ms = round((time.perf_counter() - step_start) * 1000, 3)
+                    state.status = "FAILED"
+                    state.current_node = node
+                    state.error = f"{type(exc).__name__}: {exc}"
+                    node_span.set_attribute("audit.node.status", "FAILED")
+                    node_span.set_attribute("audit.node.duration_ms", duration_ms)
+                    if isinstance(exc, GuardrailViolation):
+                        event_tag = f"{exc.category}:{exc.rule_id}@{node}"
+                        state.guardrail_events.append(event_tag)
+                        node_span.add_event(
+                            "guardrail.triggered",
+                            {
+                                "guardrail.category": exc.category,
+                                "guardrail.rule_id": exc.rule_id,
+                                "audit.node": node,
+                            },
+                        )
+                    self.tracer.mark_span_error(node_span, exc)
+                    state.budget_snapshot = self._active_breaker.snapshot.model_dump()
+                    state.step_history.append(
+                        NodeStepRecord(
+                            step_index=len(state.step_history),
+                            node=node,
+                            status="FAILED",
+                            duration_ms=duration_ms,
+                            error=state.error,
+                        )
+                    )
                     self.checkpoint_store.save(state)
                     return state
-
-                state.completed_nodes.append(node)
-                marked_complete = True
-                state.step_history.append(
-                    NodeStepRecord(
-                        step_index=len(state.step_history),
-                        node=node,
-                        status="COMPLETED",
-                        duration_ms=duration_ms,
-                        summary=summary,
-                    )
-                )
-                if node == "reporter":
-                    if (
-                        state.hitl_decision is not None
-                        and state.hitl_decision.decision == "REJECT"
-                    ):
-                        state.status = "REJECTED_HITL"
-                    else:
-                        state.status = "COMPLETED"
-                    state.current_node = None
-
-                self.checkpoint_store.save(state)
-            except Exception as exc:
-                if marked_complete and node in state.completed_nodes:
-                    state.completed_nodes.remove(node)
-                duration_ms = round((time.perf_counter() - step_start) * 1000, 3)
-                state.status = "FAILED"
-                state.current_node = node
-                state.error = f"{type(exc).__name__}: {exc}"
-                if isinstance(exc, GuardrailViolation):
-                    state.guardrail_events.append(f"{exc.category}:{exc.rule_id}@{node}")
-                state.budget_snapshot = self._active_breaker.snapshot.model_dump()
-                state.step_history.append(
-                    NodeStepRecord(
-                        step_index=len(state.step_history),
-                        node=node,
-                        status="FAILED",
-                        duration_ms=duration_ms,
-                        error=state.error,
-                    )
-                )
-                self.checkpoint_store.save(state)
-                return state
 
         if all(n in state.completed_nodes for n in DAG_NODES) and state.status == "RUNNING":
             state.status = (
@@ -324,10 +372,24 @@ class AuditGraph:
                 tool_input={"sql": query},
             )
             state.budget_snapshot = self._active_breaker.snapshot.model_dump()
-            if self.replayer is not None:
-                res = self.replayer.replay_sql(query_index=idx, sql=query)
-            else:
-                res = self.sql_sandbox.execute(query)
+            with self.tracer.start_tool_span(
+                run_id=state.run_id,
+                node="sql_analyst",
+                tool_name="sql_sandbox",
+            ) as tool_span:
+                tool_span.set_attribute("sql.query_index", idx)
+                if self.replayer is not None:
+                    res = self.replayer.replay_sql(query_index=idx, sql=query)
+                else:
+                    res = self.sql_sandbox.execute(query)
+                tool_span.set_attribute("tool.ok", res.ok and not res.truncated)
+                tool_span.set_attribute("tool.duration_ms", res.duration_ms)
+                tool_span.set_attribute("sql.row_count", res.row_count)
+                tool_span.set_attribute("sql.truncated", res.truncated)
+                if not res.ok:
+                    self.tracer.mark_span_error(
+                        tool_span, RuntimeError(res.error or "SQL sandbox failed")
+                    )
             if self.recorder is not None:
                 self.recorder.record(
                     kind="tool",
@@ -381,13 +443,24 @@ class AuditGraph:
             tool_input={"code": state.plan.python_analysis_code, "context": context},
         )
         state.budget_snapshot = self._active_breaker.snapshot.model_dump()
-        if self.replayer is not None:
-            res = self.replayer.replay_python(
-                code=state.plan.python_analysis_code,
-                context=context,
-            )
-        else:
-            res = self.python_sandbox.execute(state.plan.python_analysis_code, context=context)
+        with self.tracer.start_tool_span(
+            run_id=state.run_id,
+            node="python_analyst",
+            tool_name="python_sandbox",
+        ) as tool_span:
+            if self.replayer is not None:
+                res = self.replayer.replay_python(
+                    code=state.plan.python_analysis_code,
+                    context=context,
+                )
+            else:
+                res = self.python_sandbox.execute(state.plan.python_analysis_code, context=context)
+            tool_span.set_attribute("tool.ok", res.ok)
+            tool_span.set_attribute("tool.duration_ms", res.duration_ms)
+            if not res.ok:
+                self.tracer.mark_span_error(
+                    tool_span, RuntimeError(res.error or "Python sandbox failed")
+                )
         if self.recorder is not None:
             self.recorder.record(
                 kind="tool",
@@ -421,22 +494,32 @@ class AuditGraph:
         )
         state.budget_snapshot = self._active_breaker.snapshot.model_dump()
         start = time.perf_counter()
-        if self.replayer is not None:
-            report = self.replayer.replay_verifier(ein=state.ein)
-        else:
-            try:
-                report = run_deterministic_audit(self.db_path, ein=state.ein)
-            except ValueError as exc:
-                if self.recorder is not None:
-                    self.recorder.record(
-                        kind="tool",
-                        node="verifier",
-                        operation="deterministic_tax_verifier",
-                        input_payload={"ein": state.ein},
-                        output_payload={"__error__": str(exc)},
-                    )
-                raise
-        duration_ms = round((time.perf_counter() - start) * 1000, 3)
+        with self.tracer.start_tool_span(
+            run_id=state.run_id,
+            node="verifier",
+            tool_name="deterministic_tax_verifier",
+        ) as tool_span:
+            if self.replayer is not None:
+                report = self.replayer.replay_verifier(ein=state.ein)
+            else:
+                try:
+                    report = run_deterministic_audit(self.db_path, ein=state.ein)
+                except ValueError as exc:
+                    self.tracer.mark_span_error(tool_span, exc)
+                    if self.recorder is not None:
+                        self.recorder.record(
+                            kind="tool",
+                            node="verifier",
+                            operation="deterministic_tax_verifier",
+                            input_payload={"ein": state.ein},
+                            output_payload={"__error__": str(exc)},
+                        )
+                    raise
+            duration_ms = round((time.perf_counter() - start) * 1000, 3)
+            tool_span.set_attribute("tool.ok", True)
+            tool_span.set_attribute("tool.duration_ms", duration_ms)
+            tool_span.set_attribute("verifier.failed_checks", report.failed_checks)
+            tool_span.set_attribute("verifier.hitl_required", report.hitl_required)
         if self.recorder is not None:
             self.recorder.record(
                 kind="tool",
