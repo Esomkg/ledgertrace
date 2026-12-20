@@ -75,13 +75,19 @@ def _build_graph(
         max_memory_mb=settings.python_max_memory_mb,
         max_output_bytes=settings.python_max_output_bytes,
     )
+    effective_tracer = tracer
+    if effective_tracer is None and settings.trace_dir is not None:
+        effective_tracer = AuditTracer(
+            trace_dir=settings.trace_dir,
+            environment=settings.environment,
+        )
     return AuditGraph(
         db_path=settings.resolved_db_path(),
         checkpoint_store=store,
         sql_sandbox=sql_sbx,
         python_sandbox=py_sbx,
         recorder=recorder,
-        tracer=tracer,
+        tracer=effective_tracer,
     )
 
 
@@ -293,10 +299,21 @@ def approve(
         Path | None,
         typer.Option("--record", help="Save completed immutable cassette JSON to this path."),
     ] = None,
+    trace_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--trace-dir",
+            help="Export OpenTelemetry spans (spans.jsonl) and CloudWatch EMF metrics to this directory.",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
 ) -> None:
     """Record a Human-in-the-Loop (HITL) decision and resume the paused audit run."""
-    settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
+    settings = _build_settings(
+        db_path=db_path,
+        checkpoint_path=checkpoint_path,
+        trace_dir=trace_dir,
+    )
     recorder: CassetteRecorder | None = None
     if record_path is not None:
         TraceCassette.validate_save_path(record_path)
@@ -310,13 +327,16 @@ def approve(
             initial_entries = prior.entries
         recorder = CassetteRecorder(initial_entries=initial_entries)
     graph = _build_graph(settings, recorder=recorder)
-    state = graph.record_hitl_decision(
-        run_id,
-        decision=decision,
-        reviewer=reviewer,
-        notes=notes,
-        auto_resume=True,
-    )
+    try:
+        state = graph.record_hitl_decision(
+            run_id,
+            decision=decision,
+            reviewer=reviewer,
+            notes=notes,
+            auto_resume=True,
+        )
+    finally:
+        graph.tracer.shutdown()
     if recorder is not None and record_path is not None:
         cassette = recorder.finalize(state, provider_name=graph.llm.provider_name)
         cassette.save(record_path)
@@ -339,12 +359,26 @@ def resume(
     run_id: Annotated[str, typer.Argument(help="Audit run ID to resume from last checkpoint.")],
     db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
     checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    trace_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--trace-dir",
+            help="Export OpenTelemetry spans (spans.jsonl) and CloudWatch EMF metrics to this directory.",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
 ) -> None:
     """Resume a failed or checkpointed audit run without re-running completed nodes."""
-    settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
+    settings = _build_settings(
+        db_path=db_path,
+        checkpoint_path=checkpoint_path,
+        trace_dir=trace_dir,
+    )
     graph = _build_graph(settings)
-    state = graph.resume_run(run_id)
+    try:
+        state = graph.resume_run(run_id)
+    finally:
+        graph.tracer.shutdown()
     if as_json:
         typer.echo(state.model_dump_json(indent=2))
         if state.status == "FAILED":
