@@ -244,3 +244,142 @@ def test_lambda_step_functions_task_dispatch(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported ledgertrace_task"):
         dispatch_step_functions_task({"ledgertrace_task": "unknown"}, settings=cfg)
+
+
+class FakeS3Client:
+    """In-memory mock of boto3 S3 client for testing per-run trace archival and reads."""
+
+    def __init__(self) -> None:
+        self.objects: dict[tuple[str, str], bytes] = {}
+
+    def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        ContentType: str | None = None,
+    ) -> dict[str, Any]:
+        del ContentType
+        self.objects[(Bucket, Key)] = bytes(Body)
+        return {}
+
+    def list_objects_v2(
+        self,
+        *,
+        Bucket: str,
+        Prefix: str = "",
+        ContinuationToken: str | None = None,
+    ) -> dict[str, Any]:
+        del ContinuationToken
+        contents = [
+            {"Key": key}
+            for (bucket, key) in sorted(self.objects)
+            if bucket == Bucket and key.startswith(Prefix)
+        ]
+        return {"Contents": contents, "IsTruncated": False}
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+        data = self.objects[(Bucket, Key)]
+
+        class _Body:
+            def read(self) -> bytes:
+                return data
+
+        return {"Body": _Body()}
+
+
+def test_api_key_enforcement_and_duplicate_run_id_conflict(tmp_path: Path) -> None:
+    cfg = LedgerTraceSettings(
+        environment="test",
+        data_dir=tmp_path / "data",
+        ledger_db_path=tmp_path / "filings.duckdb",
+        checkpoint_db_path=tmp_path / "checkpoints.db",
+        trace_dir=tmp_path / "traces",
+        api_key="test-secret-key",
+    )
+    client = TestClient(create_app(settings=cfg))
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/audits").status_code == 401
+    assert client.get("/audits", headers={"X-API-Key": "wrong"}).status_code == 401
+
+    headers = {"X-API-Key": "test-secret-key"}
+    first = client.post(
+        "/audits",
+        json={"ein": "36-4419208", "run_id": "dup-run-1"},
+        headers=headers,
+    )
+    assert first.status_code == 200
+    assert first.json()["status"] == "PAUSED_HITL"
+
+    dup = client.post(
+        "/audits",
+        json={"ein": "13-1624100", "run_id": "dup-run-1"},
+        headers=headers,
+    )
+    assert dup.status_code == 409
+
+    preserved = client.get("/audits/dup-run-1", headers=headers)
+    assert preserved.status_code == 200
+    assert preserved.json()["status"] == "PAUSED_HITL"
+    assert preserved.json()["ein"] == "36-4419208"
+
+
+def test_s3_trace_isolation_and_cold_worker_lookup(tmp_path: Path) -> None:
+    fake_s3 = FakeS3Client()
+    dynamo_store = DynamoDbCheckpointStore(
+        "ledgertrace-test-checkpoints",
+        client=FakeDynamoDbClient(),
+    )
+    worker1_cfg = LedgerTraceSettings(
+        environment="test",
+        data_dir=tmp_path / "w1_data",
+        ledger_db_path=tmp_path / "filings.duckdb",
+        trace_dir=tmp_path / "w1_traces",
+        trace_s3_bucket="ledgertrace-test-traces",
+    )
+    worker1 = TestClient(
+        create_app(settings=worker1_cfg, checkpoint_store=dynamo_store, s3_client=fake_s3)
+    )
+
+    r1 = worker1.post("/audits", json={"ein": "13-1624100", "run_id": "run-s3-a"})
+    assert r1.status_code == 200
+    r2 = worker1.post("/audits", json={"ein": "36-4419208", "run_id": "run-s3-b"})
+    assert r2.status_code == 200
+    r2_hitl = worker1.post(
+        "/audits/run-s3-b/hitl",
+        json={"decision": "APPROVE", "reviewer": "auditor@example.com", "notes": "OK"},
+    )
+    assert r2_hitl.status_code == 200
+
+    keys = [key for (_, key) in fake_s3.objects]
+    run_a_keys = [k for k in keys if "/run-s3-a/" in k]
+    run_b_keys = [k for k in keys if "/run-s3-b/" in k]
+    assert len(run_a_keys) == 1
+    assert len(run_b_keys) == 2  # initial pause trace + HITL continuation trace
+
+    # Verify run-s3-b archives contain zero spans from run-s3-a.
+    for key in run_b_keys:
+        body = fake_s3.objects[("ledgertrace-test-traces", key)].decode("utf-8")
+        assert "run-s3-a" not in body
+
+    # Simulate a cold Lambda worker with a completely empty local trace_dir.
+    worker2_cfg = LedgerTraceSettings(
+        environment="test",
+        data_dir=tmp_path / "w2_data",
+        ledger_db_path=tmp_path / "filings.duckdb",
+        trace_dir=tmp_path / "w2_empty_traces",
+        trace_s3_bucket="ledgertrace-test-traces",
+    )
+    worker2 = TestClient(
+        create_app(settings=worker2_cfg, checkpoint_store=dynamo_store, s3_client=fake_s3)
+    )
+
+    traces_a = worker2.get("/traces?run_id=run-s3-a")
+    assert traces_a.status_code == 200
+    assert len(traces_a.json()) == 1
+
+    traces_b = worker2.get("/traces?run_id=run-s3-b")
+    assert traces_b.status_code == 200
+    assert len(traces_b.json()) == 2

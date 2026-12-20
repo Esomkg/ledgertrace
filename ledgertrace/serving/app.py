@@ -261,7 +261,7 @@ def create_app(
                 cfg,
                 run_id=state.run_id,
                 trace_id=state.trace_id,
-                spans=tracer.exported_spans,
+                spans=tracer.exported_spans(),
                 s3_client=s3_client,
             )
             return state
@@ -298,7 +298,7 @@ def create_app(
                 cfg,
                 run_id=state.run_id,
                 trace_id=state.trace_id,
-                spans=tracer.exported_spans,
+                spans=tracer.exported_spans(),
                 s3_client=s3_client,
             )
             return state
@@ -320,7 +320,7 @@ def create_app(
                 cfg,
                 run_id=state.run_id,
                 trace_id=state.trace_id,
-                spans=tracer.exported_spans,
+                spans=tracer.exported_spans(),
                 s3_client=s3_client,
             )
             return state
