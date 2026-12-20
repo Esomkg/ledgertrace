@@ -122,6 +122,9 @@ class AuditState(BaseModel):
 
     final_report: str | None = None
     error: str | None = None
+    pii_redactions: dict[str, int] = Field(default_factory=dict)
+    guardrail_events: list[str] = Field(default_factory=list)
+    budget_snapshot: dict[str, Any] = Field(default_factory=dict)
     version: int = 0
 
     created_at_utc: str = Field(default_factory=utc_now_iso)

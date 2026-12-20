@@ -14,6 +14,7 @@ from ledgertrace.agents.checkpoints import SqliteCheckpointStore
 from ledgertrace.agents.graph import AuditGraph
 from ledgertrace.config import LedgerTraceSettings
 from ledgertrace.data.filings import seed_filings_database
+from ledgertrace.replay.cassette import CassetteRecorder, TraceCassette
 from ledgertrace.sandbox.python_sandbox import PythonSandbox
 from ledgertrace.sandbox.sql_sandbox import SqlSandbox
 from ledgertrace.verifiers.tax_rules import run_deterministic_audit
@@ -39,7 +40,11 @@ def _build_settings(
     return LedgerTraceSettings(**overrides)
 
 
-def _build_graph(settings: LedgerTraceSettings) -> AuditGraph:
+def _build_graph(
+    settings: LedgerTraceSettings,
+    *,
+    recorder: CassetteRecorder | None = None,
+) -> AuditGraph:
     store = SqliteCheckpointStore(settings.resolved_checkpoint_path())
     sql_sbx = SqlSandbox(
         settings.resolved_db_path(),
@@ -57,6 +62,7 @@ def _build_graph(settings: LedgerTraceSettings) -> AuditGraph:
         checkpoint_store=store,
         sql_sandbox=sql_sbx,
         python_sandbox=py_sbx,
+        recorder=recorder,
     )
 
 
@@ -188,12 +194,23 @@ def audit(
     ] = "Full IRS Form 990, federal grant, and payroll tax compliance audit",
     db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
     checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    record_path: Annotated[
+        Path | None,
+        typer.Option("--record", help="Record an immutable trace cassette JSON file to this path."),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
 ) -> None:
     """Run the stateful multi-agent financial audit DAG with persistent checkpoints."""
+    if record_path is not None:
+        TraceCassette.validate_save_path(record_path)
     settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
-    graph = _build_graph(settings)
+    recorder = CassetteRecorder() if record_path is not None else None
+    graph = _build_graph(settings, recorder=recorder)
     state = graph.start_run(ein=ein, objective=objective)
+
+    if recorder is not None and record_path is not None:
+        cassette = recorder.finalize(state, provider_name=graph.llm.provider_name)
+        cassette.save(record_path)
 
     if as_json:
         typer.echo(state.model_dump_json(indent=2))
@@ -225,11 +242,34 @@ def approve(
     notes: Annotated[str, typer.Option("--notes", help="Optional approval notes.")] = "",
     db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
     checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    record_from: Annotated[
+        Path | None,
+        typer.Option(
+            "--record-from",
+            help="Paused cassette JSON to extend with the HITL decision and final report.",
+        ),
+    ] = None,
+    record_path: Annotated[
+        Path | None,
+        typer.Option("--record", help="Save completed immutable cassette JSON to this path."),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
 ) -> None:
     """Record a Human-in-the-Loop (HITL) decision and resume the paused audit run."""
     settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
-    graph = _build_graph(settings)
+    recorder: CassetteRecorder | None = None
+    if record_path is not None:
+        TraceCassette.validate_save_path(record_path)
+        initial_entries = None
+        if record_from is not None:
+            prior = TraceCassette.load(record_from)
+            if prior.run_id != run_id:
+                raise typer.BadParameter(
+                    f"--record-from cassette belongs to run '{prior.run_id}', not '{run_id}'."
+                )
+            initial_entries = prior.entries
+        recorder = CassetteRecorder(initial_entries=initial_entries)
+    graph = _build_graph(settings, recorder=recorder)
     state = graph.record_hitl_decision(
         run_id,
         decision=decision,
@@ -237,6 +277,9 @@ def approve(
         notes=notes,
         auto_resume=True,
     )
+    if recorder is not None and record_path is not None:
+        cassette = recorder.finalize(state, provider_name=graph.llm.provider_name)
+        cassette.save(record_path)
     if as_json:
         typer.echo(state.model_dump_json(indent=2))
         if state.status == "FAILED":
@@ -296,6 +339,38 @@ def runs(
     for s in items:
         table.add_row(s.run_id, s.ein, s.status, f"{len(s.completed_nodes)}/7", s.updated_at_utc)
     console.print(table)
+
+
+@app.command()
+def replay(
+    cassette_path: Annotated[Path, typer.Argument(help="Path to recorded TraceCassette JSON.")],
+    checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON equivalence report.")] = False,
+) -> None:
+    """Replay a recorded TraceCassette bit-for-bit offline with zero live DB or LLM calls."""
+    settings = _build_settings(checkpoint_path=checkpoint_path)
+    store = SqliteCheckpointStore(settings.resolved_checkpoint_path())
+    state, equivalence = AuditGraph.replay_cassette(cassette_path, checkpoint_store=store)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {"run_id": state.run_id, "equivalence": equivalence},
+                indent=2,
+            )
+        )
+        if not equivalence["exact_match"]:
+            raise typer.Exit(code=1)
+        return
+
+    style = "green" if equivalence["exact_match"] else "red"
+    console.print(
+        f"[{style}]Replay exact_match={equivalence['exact_match']}[/{style}] | "
+        f"Status: {equivalence['replayed_status']} | "
+        f"Entries: {equivalence['recorded_entries']} | "
+        f"Digest: {equivalence['cassette_sha256'][:12]}"
+    )
+    if not equivalence["exact_match"]:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
