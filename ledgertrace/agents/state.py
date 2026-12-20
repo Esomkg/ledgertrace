@@ -103,6 +103,7 @@ class AuditState(BaseModel):
     run_id: str
     ein: str
     objective: str
+    ledger_db_path: str | None = None
     status: AuditStatus = "PENDING"
     current_node: NodeName | None = None
     completed_nodes: list[NodeName] = Field(default_factory=list)

@@ -67,6 +67,7 @@ class AuditGraph:
             run_id=run_id or f"audit-{uuid.uuid4().hex[:12]}",
             ein=validated_ein,
             objective=objective,
+            ledger_db_path=str(self.db_path.resolve()),
             status="RUNNING",
         )
         self.checkpoint_store.save(state)
@@ -88,6 +89,15 @@ class AuditGraph:
 
         if state.status == "PAUSED_HITL" and state.hitl_decision is None:
             return state
+
+        if (
+            state.ledger_db_path is not None
+            and Path(state.ledger_db_path).resolve() != self.db_path.resolve()
+        ):
+            raise ValueError(
+                f"Audit run '{run_id}' was started against ledger '{state.ledger_db_path}', "
+                f"cannot resume against different ledger '{self.db_path.resolve()}'."
+            )
 
         state.status = "RUNNING"
         state.error = None

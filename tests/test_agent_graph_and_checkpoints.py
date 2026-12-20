@@ -195,3 +195,21 @@ def test_checkpoint_db_created_with_owner_only_permissions(tmp_path: Path) -> No
     mode = stat.S_IMODE(cp_path.stat().st_mode)
     assert mode == 0o600
 
+
+def test_resume_rejects_mismatched_ledger_db(tmp_path: Path) -> None:
+    db_a = tmp_path / "ledger_a.duckdb"
+    db_b = tmp_path / "ledger_b.duckdb"
+    cp_path = tmp_path / "checkpoints.db"
+    seed_filings_database(db_a)
+    seed_filings_database(db_b)
+    store = SqliteCheckpointStore(cp_path)
+
+    crashed = AuditGraph(db_path=db_a, checkpoint_store=store).start_run(
+        ein="13-1624100", fail_at_node="verifier"
+    )
+    assert crashed.status == "FAILED"
+
+    with pytest.raises(ValueError, match="different ledger"):
+        AuditGraph(db_path=db_b, checkpoint_store=store).resume_run(crashed.run_id)
+
+
