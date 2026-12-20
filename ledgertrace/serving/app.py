@@ -245,17 +245,18 @@ def create_app(
 
     @api.post("/audits", response_model=AuditState, dependencies=auth_deps)
     def start_audit(req: StartAuditRequest) -> AuditState:
-        if req.run_id is not None and store.load(req.run_id) is not None:
+        run_id = req.run_id.strip() or None if req.run_id is not None else None
+        if run_id is not None and store.load(run_id) is not None:
             raise HTTPException(
                 status_code=409,
-                detail=f"Audit run '{req.run_id}' already exists.",
+                detail=f"Audit run '{run_id}' already exists.",
             )
         graph, tracer = _make_graph()
         try:
             state = graph.start_run(
                 ein=req.ein,
                 objective=req.objective,
-                run_id=req.run_id,
+                run_id=run_id,
             )
             _archive_run_traces_to_s3(
                 cfg,
