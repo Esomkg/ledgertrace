@@ -68,11 +68,11 @@ resource "aws_dynamodb_table" "checkpoints" {
 }
 
 # ------------------------------------------------------------------------------
-# ECR Repository: Docker Lambda Control Plane Image (Keep Last 3 Images)
+# ECR Repository: Docker Lambda Control Plane Image (Immutable Tags)
 # ------------------------------------------------------------------------------
 resource "aws_ecr_repository" "control_plane" {
   name                 = "${local.name_prefix}-api"
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE"
 
   image_scanning_configuration {
     scan_on_push = true
@@ -86,11 +86,12 @@ resource "aws_ecr_lifecycle_policy" "control_plane" {
     rules = [
       {
         rulePriority = 1
-        description  = "Keep only the 3 most recent Lambda images to stay within ECR Free Tier"
+        description  = "Expire only untagged images after 7 days so active or rolled-back tagged images are never deleted"
         selection = {
-          tagStatus   = "any"
-          countType   = "imageCountMoreThan"
-          countNumber = 3
+          tagStatus   = "untagged"
+          countType   = "sinceImagePushed"
+          countUnit   = "days"
+          countNumber = 7
         }
         action = {
           type = "expire"

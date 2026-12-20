@@ -17,9 +17,14 @@ variable "project_name" {
 }
 
 variable "lambda_image_uri" {
-  description = "Container image URI in ECR for the LedgerTrace Lambda control plane. Leave empty during initial bootstrap before pushing the image."
+  description = "Immutable container image URI (pinned tag or @sha256 digest) in ECR for the LedgerTrace Lambda control plane. Leave empty during initial bootstrap before pushing the image."
   type        = string
   default     = ""
+
+  validation {
+    condition     = trimspace(var.lambda_image_uri) == "" || !endswith(lower(trimspace(var.lambda_image_uri)), ":latest")
+    error_message = "lambda_image_uri must use an immutable tag (e.g. git SHA) or @sha256 digest, not ':latest'."
+  }
 }
 
 variable "lambda_memory_mb" {
