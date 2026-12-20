@@ -101,9 +101,17 @@ class TraceCassette(BaseModel):
             flags |= os.O_TRUNC if overwrite else os.O_EXCL
             fd = os.open(str(target), flags, 0o600)
             try:
-                os.write(fd, content)
-            finally:
-                os.close(fd)
+                with os.fdopen(fd, "wb") as fh:
+                    written = fh.write(content)
+                    if written != len(content):
+                        raise OSError(
+                            f"Short write saving cassette: wrote {written}/{len(content)} bytes."
+                        )
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
             os.chmod(target, 0o600)
         else:
             target.write_bytes(content)
