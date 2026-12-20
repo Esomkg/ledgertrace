@@ -422,6 +422,22 @@ def run_eval(
                     f"DuckDB ledger not found at '{target_db}'. Run `ledgertrace seed` or pass `--seed`."
                 )
 
+        resolved_db = target_db.resolve()
+        for flag_name, out_path in (
+            ("--output-json", output_json),
+            ("--output-card", output_card),
+        ):
+            if out_path is not None and out_path.resolve() == resolved_db:
+                raise typer.BadParameter(
+                    f"{flag_name} ('{out_path}') cannot point to the input DuckDB ledger '{target_db}'."
+                )
+        if (
+            output_json is not None
+            and output_card is not None
+            and output_json.resolve() == output_card.resolve()
+        ):
+            raise typer.BadParameter("--output-json and --output-card must point to different files.")
+
         runner = TrajectoryEvalRunner(db_path=target_db, thresholds=thresholds)
         report = runner.run()
 
