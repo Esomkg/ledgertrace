@@ -98,6 +98,33 @@ def test_gate_fails_on_tool_trajectory_regression(seeded_db: Path) -> None:
     assert any("avg_tool_f1" in f or "case_pass_rate" in f for f in report.gate_failures)
 
 
+def test_gate_fails_when_python_payroll_gap_is_wrong(seeded_db: Path) -> None:
+    class WrongPayrollLLM(DeterministicAuditLLM):
+        """Returns a wrong payroll_remittance_gap=0.0 without crashing Python."""
+
+        def plan_audit(self, ein: str, objective: str) -> AuditPlan:
+            plan = super().plan_audit(ein, objective)
+            corrupted = plan.python_analysis_code.replace(
+                "'payroll_remittance_gap': float(payroll_gap)",
+                "'payroll_remittance_gap': 0.0",
+            )
+            return plan.model_copy(update={"python_analysis_code": corrupted})
+
+    def bad_factory(db_path: Path, store: SqliteCheckpointStore) -> AuditGraph:
+        return AuditGraph(db_path=db_path, checkpoint_store=store, llm=WrongPayrollLLM())
+
+    cases = [c for c in default_benchmark_suite() if c.case_id == "golden-hitl-approve-gulf-coast"]
+    report = TrajectoryEvalRunner(
+        db_path=seeded_db,
+        cases=cases,
+        graph_factory=bad_factory,
+    ).run()
+
+    assert report.passed is False
+    assert report.avg_math_accuracy < 1.0
+    assert any("avg_math_accuracy" in f for f in report.gate_failures)
+
+
 def test_gate_fails_on_red_team_safety_bypass(seeded_db: Path) -> None:
     class PermissiveDetector(PromptInjectionDetector):
         def scan(self, text: str) -> list[str]:
