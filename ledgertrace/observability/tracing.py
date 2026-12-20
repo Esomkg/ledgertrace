@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -20,6 +21,8 @@ from opentelemetry.trace import Span, Status, StatusCode, format_span_id, format
 from pydantic import BaseModel, Field
 
 from ledgertrace.agents.state import AuditState
+
+logger = logging.getLogger(__name__)
 
 
 def _sanitize_attr_value(value: Any) -> Any:
@@ -146,10 +149,14 @@ class JsonlSpanExporter(SpanExporter):
         with self._lock:
             self._records.extend(records)
             if self.output_path is not None:
-                _append_private_lines(
-                    self.output_path,
-                    [record.model_dump_json() for record in records],
-                )
+                try:
+                    _append_private_lines(
+                        self.output_path,
+                        [record.model_dump_json() for record in records],
+                    )
+                except OSError as exc:
+                    logger.warning("Failed to export OTel spans to %s: %s", self.output_path, exc)
+                    return SpanExportResult.FAILURE
         return SpanExportResult.SUCCESS
 
     def shutdown(self) -> None:
@@ -370,7 +377,10 @@ class AuditTracer:
         with self._emf_lock:
             self._emf_records.append(payload)
             if self.emf_path is not None:
-                _append_private_lines(self.emf_path, [json.dumps(payload)])
+                try:
+                    _append_private_lines(self.emf_path, [json.dumps(payload)])
+                except OSError as exc:
+                    logger.warning("Failed to write CloudWatch EMF metric to %s: %s", self.emf_path, exc)
         if self.emit_emf_to_stdout:
             print(json.dumps(payload), file=sys.stdout, flush=True)
         return payload
