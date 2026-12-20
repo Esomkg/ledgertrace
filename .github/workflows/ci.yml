@@ -26,3 +26,5 @@ jobs:
           ledgertrace seed --db-path /tmp/ci_filings.duckdb
           ledgertrace verify --db-path /tmp/ci_filings.duckdb --json > /tmp/audit.json
           ledgertrace sql "SELECT ein, org_name, total_revenue FROM form_990_filings ORDER BY ein" --db-path /tmp/ci_filings.duckdb --json
+          ledgertrace audit --ein 13-1624100 --db-path /tmp/ci_filings.duckdb --checkpoint-path /tmp/ci_cp.db --json > /tmp/run_clean.json
+          ledgertrace runs --checkpoint-path /tmp/ci_cp.db --json

@@ -25,6 +25,10 @@ class LedgerTraceSettings(BaseSettings):
         default=None,
         description="Explicit path to the DuckDB filings database (defaults to <data_dir>/filings.duckdb).",
     )
+    checkpoint_db_path: Path | None = Field(
+        default=None,
+        description="Explicit path to the SQLite checkpoint database (defaults to <data_dir>/checkpoints.db).",
+    )
     sql_max_rows: int = Field(default=500, ge=1, le=10_000)
     sql_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
 
@@ -37,3 +41,8 @@ class LedgerTraceSettings(BaseSettings):
         if self.ledger_db_path is not None:
             return self.ledger_db_path
         return self.data_dir / "filings.duckdb"
+
+    def resolved_checkpoint_path(self) -> Path:
+        if self.checkpoint_db_path is not None:
+            return self.checkpoint_db_path
+        return self.data_dir / "checkpoints.db"

@@ -10,6 +10,8 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from ledgertrace.agents.checkpoints import SqliteCheckpointStore
+from ledgertrace.agents.graph import AuditGraph
 from ledgertrace.config import LedgerTraceSettings
 from ledgertrace.data.filings import seed_filings_database
 from ledgertrace.sandbox.python_sandbox import PythonSandbox
@@ -22,6 +24,40 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _build_settings(
+    *,
+    db_path: Path | None = None,
+    checkpoint_path: Path | None = None,
+) -> LedgerTraceSettings:
+    overrides: dict[str, Path] = {}
+    if db_path is not None:
+        overrides["ledger_db_path"] = db_path
+    if checkpoint_path is not None:
+        overrides["checkpoint_db_path"] = checkpoint_path
+    return LedgerTraceSettings(**overrides)
+
+
+def _build_graph(settings: LedgerTraceSettings) -> AuditGraph:
+    store = SqliteCheckpointStore(settings.resolved_checkpoint_path())
+    sql_sbx = SqlSandbox(
+        settings.resolved_db_path(),
+        max_rows=settings.sql_max_rows,
+        timeout_seconds=settings.sql_timeout_seconds,
+    )
+    py_sbx = PythonSandbox(
+        timeout_seconds=settings.python_timeout_seconds,
+        max_cpu_seconds=settings.python_max_cpu_seconds,
+        max_memory_mb=settings.python_max_memory_mb,
+        max_output_bytes=settings.python_max_output_bytes,
+    )
+    return AuditGraph(
+        db_path=settings.resolved_db_path(),
+        checkpoint_store=store,
+        sql_sandbox=sql_sbx,
+        python_sandbox=py_sbx,
+    )
 
 
 @app.command()
@@ -141,6 +177,124 @@ def verify(
             "YES" if f.requires_hitl else "no",
             f.message,
         )
+    console.print(table)
+
+
+@app.command()
+def audit(
+    ein: Annotated[str, typer.Option("--ein", help="Target organization EIN (XX-XXXXXXX).")],
+    objective: Annotated[
+        str, typer.Option("--objective", help="Audit objective prompt.")
+    ] = "Full IRS Form 990, federal grant, and payroll tax compliance audit",
+    db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
+    checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
+) -> None:
+    """Run the stateful multi-agent financial audit DAG with persistent checkpoints."""
+    settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
+    graph = _build_graph(settings)
+    state = graph.start_run(ein=ein, objective=objective)
+
+    if as_json:
+        typer.echo(state.model_dump_json(indent=2))
+        if state.status == "FAILED":
+            raise typer.Exit(code=1)
+        return
+
+    console.print(
+        f"[bold]Run:[/bold] {state.run_id} | [bold]EIN:[/bold] {state.ein} | "
+        f"[bold]Status:[/bold] {state.status} | [bold]Nodes:[/bold] {len(state.completed_nodes)}/7"
+    )
+    if state.status == "FAILED":
+        console.print(f"[red]Audit Failed:[/red] {state.error}")
+        raise typer.Exit(code=1)
+    if state.status == "PAUSED_HITL":
+        console.print(f"[yellow]HITL Pause:[/yellow] {state.hitl_reason}")
+        console.print(
+            f"Run `ledgertrace approve {state.run_id} --decision APPROVE --reviewer <name>` to resume."
+        )
+    elif state.final_report:
+        console.print(state.final_report)
+
+
+@app.command()
+def approve(
+    run_id: Annotated[str, typer.Argument(help="Paused audit run ID.")],
+    decision: Annotated[str, typer.Option("--decision", help="APPROVE or REJECT.")] = "APPROVE",
+    reviewer: Annotated[str, typer.Option("--reviewer", help="Reviewer name/email.")] = "auditor",
+    notes: Annotated[str, typer.Option("--notes", help="Optional approval notes.")] = "",
+    db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
+    checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
+) -> None:
+    """Record a Human-in-the-Loop (HITL) decision and resume the paused audit run."""
+    settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
+    graph = _build_graph(settings)
+    state = graph.record_hitl_decision(
+        run_id,
+        decision=decision,
+        reviewer=reviewer,
+        notes=notes,
+        auto_resume=True,
+    )
+    if as_json:
+        typer.echo(state.model_dump_json(indent=2))
+        if state.status == "FAILED":
+            raise typer.Exit(code=1)
+        return
+
+    if state.status == "FAILED":
+        console.print(f"[red]Audit Failed:[/red] {state.error}")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Resumed {state.run_id} -> {state.status}[/green]")
+    if state.final_report:
+        console.print(state.final_report)
+
+
+@app.command()
+def resume(
+    run_id: Annotated[str, typer.Argument(help="Audit run ID to resume from last checkpoint.")],
+    db_path: Annotated[Path | None, typer.Option("--db-path")] = None,
+    checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
+) -> None:
+    """Resume a failed or checkpointed audit run without re-running completed nodes."""
+    settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
+    graph = _build_graph(settings)
+    state = graph.resume_run(run_id)
+    if as_json:
+        typer.echo(state.model_dump_json(indent=2))
+        if state.status == "FAILED":
+            raise typer.Exit(code=1)
+        return
+    if state.status == "FAILED":
+        console.print(f"[red]Audit Failed:[/red] {state.error}")
+        raise typer.Exit(code=1)
+    console.print(f"[bold]Run:[/bold] {state.run_id} | [bold]Status:[/bold] {state.status}")
+
+
+@app.command()
+def runs(
+    checkpoint_path: Annotated[Path | None, typer.Option("--checkpoint-path")] = None,
+    limit: Annotated[int, typer.Option("--limit")] = 20,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List checkpointed multi-agent audit runs."""
+    settings = _build_settings(checkpoint_path=checkpoint_path)
+    store = SqliteCheckpointStore(settings.resolved_checkpoint_path())
+    items = store.list_runs(limit=limit)
+    if as_json:
+        typer.echo(json.dumps([s.model_dump() for s in items], indent=2))
+        return
+
+    table = Table(title=f"Checkpointed Audit Runs ({len(items)})")
+    table.add_column("Run ID")
+    table.add_column("EIN")
+    table.add_column("Status")
+    table.add_column("Nodes")
+    table.add_column("Updated (UTC)")
+    for s in items:
+        table.add_row(s.run_id, s.ein, s.status, f"{len(s.completed_nodes)}/7", s.updated_at_utc)
     console.print(table)
 
 
