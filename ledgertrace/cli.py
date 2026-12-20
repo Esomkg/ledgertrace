@@ -17,6 +17,17 @@ from ledgertrace.config import LedgerTraceSettings
 from ledgertrace.data.filings import seed_filings_database
 from ledgertrace.evals.metrics import EvalGateThresholds
 from ledgertrace.evals.runner import TrajectoryEvalRunner, render_eval_card_markdown
+from ledgertrace.observability.clustering import (
+    cluster_failures,
+    extract_failures_from_eval_report,
+    extract_failures_from_states,
+    render_triage_markdown,
+)
+from ledgertrace.observability.tracing import (
+    AuditTracer,
+    load_spans_jsonl,
+    summarize_traces,
+)
 from ledgertrace.replay.cassette import CassetteRecorder, TraceCassette
 from ledgertrace.sandbox.python_sandbox import PythonSandbox
 from ledgertrace.sandbox.sql_sandbox import SqlSandbox
@@ -34,12 +45,15 @@ def _build_settings(
     *,
     db_path: Path | None = None,
     checkpoint_path: Path | None = None,
+    trace_dir: Path | None = None,
 ) -> LedgerTraceSettings:
     overrides: dict[str, Path] = {}
     if db_path is not None:
         overrides["ledger_db_path"] = db_path
     if checkpoint_path is not None:
         overrides["checkpoint_db_path"] = checkpoint_path
+    if trace_dir is not None:
+        overrides["trace_dir"] = trace_dir
     return LedgerTraceSettings(**overrides)
 
 
@@ -47,6 +61,7 @@ def _build_graph(
     settings: LedgerTraceSettings,
     *,
     recorder: CassetteRecorder | None = None,
+    tracer: AuditTracer | None = None,
 ) -> AuditGraph:
     store = SqliteCheckpointStore(settings.resolved_checkpoint_path())
     sql_sbx = SqlSandbox(
@@ -66,6 +81,7 @@ def _build_graph(
         sql_sandbox=sql_sbx,
         python_sandbox=py_sbx,
         recorder=recorder,
+        tracer=tracer,
     )
 
 
@@ -201,15 +217,36 @@ def audit(
         Path | None,
         typer.Option("--record", help="Record an immutable trace cassette JSON file to this path."),
     ] = None,
+    trace_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--trace-dir",
+            help="Export OpenTelemetry spans (spans.jsonl) and CloudWatch EMF metrics to this directory.",
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
 ) -> None:
     """Run the stateful multi-agent financial audit DAG with persistent checkpoints."""
     if record_path is not None:
         TraceCassette.validate_save_path(record_path)
-    settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
+    settings = _build_settings(
+        db_path=db_path,
+        checkpoint_path=checkpoint_path,
+        trace_dir=trace_dir,
+    )
     recorder = CassetteRecorder() if record_path is not None else None
-    graph = _build_graph(settings, recorder=recorder)
-    state = graph.start_run(ein=ein, objective=objective)
+    effective_trace_dir = trace_dir or settings.trace_dir
+    tracer = (
+        AuditTracer(trace_dir=effective_trace_dir, environment=settings.environment)
+        if effective_trace_dir is not None
+        else None
+    )
+    graph = _build_graph(settings, recorder=recorder, tracer=tracer)
+    try:
+        state = graph.start_run(ein=ein, objective=objective)
+    finally:
+        if tracer is not None:
+            tracer.shutdown()
 
     if recorder is not None and record_path is not None:
         cassette = recorder.finalize(state, provider_name=graph.llm.provider_name)
@@ -469,6 +506,169 @@ def run_eval(
         for failure in report.gate_failures:
             console.print(f"  [red]- {failure}[/red]")
         raise typer.Exit(code=1)
+
+
+@app.command()
+def traces(
+    trace_dir: Annotated[
+        Path | None,
+        typer.Option("--trace-dir", help="Directory containing exported spans.jsonl."),
+    ] = None,
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Optional audit run ID filter."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON trace summaries.")] = False,
+) -> None:
+    """Inspect exported OpenTelemetry traces and per-node latency breakdowns."""
+    settings = _build_settings(trace_dir=trace_dir)
+    spans_path = settings.resolved_trace_dir() / "spans.jsonl"
+    spans = load_spans_jsonl(spans_path)
+    summaries = summarize_traces(spans)
+    if run_id is not None:
+        summaries = [s for s in summaries if s.run_id == run_id]
+
+    if as_json:
+        typer.echo(json.dumps([s.model_dump() for s in summaries], indent=2))
+        return
+
+    if not summaries:
+        console.print(f"No traces found in '{spans_path}'.")
+        return
+
+    table = Table(title=f"OpenTelemetry Audit Traces ({len(summaries)})")
+    table.add_column("Trace ID", style="cyan")
+    table.add_column("Run ID")
+    table.add_column("EIN")
+    table.add_column("Status")
+    table.add_column("Spans", justify="right")
+    table.add_column("Errors", justify="right")
+    table.add_column("Tools", justify="right")
+    table.add_column("Duration (ms)", justify="right")
+
+    for item in summaries:
+        table.add_row(
+            item.trace_id[:16],
+            item.run_id or "-",
+            item.ein or "-",
+            item.status,
+            str(item.span_count),
+            str(item.error_span_count),
+            str(item.tool_calls),
+            f"{item.total_duration_ms:.2f}",
+        )
+    console.print(table)
+
+
+@app.command()
+def triage(
+    checkpoint_path: Annotated[
+        Path | None,
+        typer.Option("--checkpoint-path", help="SQLite checkpoint DB to analyze for failed runs."),
+    ] = None,
+    eval_report: Annotated[
+        Path | None,
+        typer.Option(
+            "--eval-report",
+            help="Optional Trajectory Eval JSON report to cluster failed benchmark cases from.",
+        ),
+    ] = None,
+    output_json: Annotated[
+        Path | None,
+        typer.Option("--output-json", help="Write JSON FailureTriageReport to this path."),
+    ] = None,
+    output_md: Annotated[
+        Path | None,
+        typer.Option("--output-md", help="Write Markdown failure triage report to this path."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON FailureTriageReport.")] = False,
+) -> None:
+    """Cluster failed audit runs or eval cases into actionable root-cause groups."""
+    settings = _build_settings(checkpoint_path=checkpoint_path)
+    protected_inputs: list[Path] = []
+    if eval_report is not None:
+        if not eval_report.exists():
+            raise typer.BadParameter(f"Eval report not found at '{eval_report}'.")
+        protected_inputs.append(eval_report.resolve())
+    else:
+        protected_inputs.append(settings.resolved_checkpoint_path().resolve())
+
+    for flag_name, out_path in (
+        ("--output-json", output_json),
+        ("--output-md", output_md),
+    ):
+        if out_path is not None and out_path.resolve() in protected_inputs:
+            raise typer.BadParameter(
+                f"{flag_name} ('{out_path}') cannot overwrite an input file."
+            )
+    if (
+        output_json is not None
+        and output_md is not None
+        and output_json.resolve() == output_md.resolve()
+    ):
+        raise typer.BadParameter("--output-json and --output-md must point to different files.")
+
+    if eval_report is not None:
+        payload = json.loads(eval_report.read_text(encoding="utf-8"))
+        instances, total_runs = extract_failures_from_eval_report(payload)
+        report = cluster_failures(
+            instances,
+            total_runs=total_runs,
+            source=f"eval_report:{eval_report.name}",
+        )
+    else:
+        cp_path = settings.resolved_checkpoint_path()
+        if not cp_path.exists():
+            report = cluster_failures([], total_runs=0, source=f"checkpoints:{cp_path.name}")
+        else:
+            store = SqliteCheckpointStore(cp_path)
+            all_runs = store.list_runs(limit=1000)
+            instances = extract_failures_from_states(all_runs)
+            report = cluster_failures(
+                instances,
+                total_runs=len(all_runs),
+                source=f"checkpoints:{cp_path.name}",
+            )
+
+    if output_json is not None:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    if output_md is not None:
+        output_md.parent.mkdir(parents=True, exist_ok=True)
+        output_md.write_text(render_triage_markdown(report), encoding="utf-8")
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+
+    console.print(
+        f"[bold]Failure Triage ({report.source}):[/bold] "
+        f"{report.failed_runs}/{report.total_runs_analyzed} failed "
+        f"({report.failure_rate_pct:.2f}%) across {len(report.clusters)} cluster(s)."
+    )
+    if not report.clusters:
+        return
+
+    table = Table(title="Root-Cause Failure Clusters")
+    table.add_column("Cluster ID", style="cyan")
+    table.add_column("Category", style="red")
+    table.add_column("Node")
+    table.add_column("Tool")
+    table.add_column("Count", justify="right")
+    table.add_column("Share", justify="right")
+    table.add_column("Sample Error")
+
+    for cluster in report.clusters:
+        table.add_row(
+            cluster.cluster_id,
+            cluster.category,
+            cluster.failed_node or "-",
+            cluster.tool_name or "-",
+            str(cluster.count),
+            f"{cluster.share_pct:.1f}%",
+            cluster.sample_error[:80],
+        )
+    console.print(table)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,14 @@ class LedgerTraceSettings(BaseSettings):
         default=None,
         description="Explicit path to the SQLite checkpoint database (defaults to <data_dir>/checkpoints.db).",
     )
+    trace_dir: Path | None = Field(
+        default=None,
+        description="Directory for OpenTelemetry JSONL spans and CloudWatch EMF metrics (defaults to <data_dir>/traces).",
+    )
+    environment: str = Field(
+        default="dev",
+        description="Deployment environment tag for OpenTelemetry resources and CloudWatch EMF dimensions.",
+    )
     sql_max_rows: int = Field(default=500, ge=1, le=10_000)
     sql_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
 
@@ -46,3 +54,8 @@ class LedgerTraceSettings(BaseSettings):
         if self.checkpoint_db_path is not None:
             return self.checkpoint_db_path
         return self.data_dir / "checkpoints.db"
+
+    def resolved_trace_dir(self) -> Path:
+        if self.trace_dir is not None:
+            return self.trace_dir
+        return self.data_dir / "traces"
