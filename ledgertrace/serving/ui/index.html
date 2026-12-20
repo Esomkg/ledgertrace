@@ -422,6 +422,7 @@
         <button class="tab-btn" data-tab="triage" onclick="switchTab('triage')">Failure Triage</button>
         <button class="tab-btn" data-tab="evals" onclick="switchTab('evals')">Trajectory Evals</button>
         <input id="apiKeyInput" class="key-input" type="password" placeholder="Optional X-API-Key" title="Only needed if LEDGERTRACE_API_KEY is enabled on the server" />
+        <button class="secondary" onclick="reloadAll()" title="Apply X-API-Key and reload filings, runs, and triage">Apply</button>
       </div>
     </header>
 
@@ -937,6 +938,25 @@
         btn.disabled = false;
       }
     }
+
+    async function reloadAll() {
+      clearNotice("auditNotice");
+      await loadFilings();
+      await loadRuns();
+      if (!document.getElementById("tab-triage").classList.contains("hidden")) {
+        await loadTriage();
+      }
+    }
+
+    document.getElementById("apiKeyInput").addEventListener("change", () => {
+      reloadAll();
+    });
+    document.getElementById("apiKeyInput").addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        reloadAll();
+      }
+    });
 
     document.getElementById("runsList").addEventListener("click", (evt) => {
       const item = evt.target.closest(".run-item[data-run-id]");
