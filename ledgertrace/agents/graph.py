@@ -160,6 +160,7 @@ class AuditGraph:
         reviewer: str,
         notes: str = "",
         auto_resume: bool = True,
+        decided_at_utc: str | None = None,
     ) -> AuditState:
         """Record a human APPROVE/REJECT decision on a paused run and optionally resume it."""
         normalized = decision.strip().upper()
@@ -187,11 +188,14 @@ class AuditGraph:
                 state.pii_redactions[k] = state.pii_redactions.get(k, 0) + v
 
         expected_version = state.version
-        state.hitl_decision = HitlDecision(
-            decision=normalized,  # type: ignore[arg-type]
-            reviewer=reviewer,
-            notes=notes,
-        )
+        decision_kwargs: dict[str, Any] = {
+            "decision": normalized,
+            "reviewer": reviewer,
+            "notes": notes,
+        }
+        if decided_at_utc is not None:
+            decision_kwargs["decided_at_utc"] = decided_at_utc
+        state.hitl_decision = HitlDecision(**decision_kwargs)
         self.checkpoint_store.save(state, expected_version=expected_version)
 
         if auto_resume:
@@ -546,12 +550,14 @@ class AuditGraph:
             run_id=f"replay-{cassette.run_id}-{uuid.uuid4().hex[:6]}",
         )
         if state.status == "PAUSED_HITL" and cassette.hitl_decision is not None:
+            recorded_ts = cassette.hitl_decision.get("decided_at_utc")
             state = graph.record_hitl_decision(
                 state.run_id,
                 decision=str(cassette.hitl_decision["decision"]),
                 reviewer=str(cassette.hitl_decision["reviewer"]),
                 notes=str(cassette.hitl_decision.get("notes", "")),
                 auto_resume=True,
+                decided_at_utc=str(recorded_ts) if recorded_ts is not None else None,
             )
         equivalence = verify_replay_equivalence(cassette, state, replayer)
         return state, equivalence

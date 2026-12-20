@@ -396,6 +396,13 @@ def test_cli_record_approve_and_replay_full_hitl_run(
     rep_payload = json.loads(rep_res.stdout)
     assert rep_payload["equivalence"]["exact_match"] is True
     assert rep_payload["equivalence"]["replayed_status"] == "COMPLETED"
+    replayed_checkpoint = SqliteCheckpointStore(cp_path).load(rep_payload["run_id"])
+    assert replayed_checkpoint is not None
+    assert replayed_checkpoint.hitl_decision is not None
+    assert (
+        replayed_checkpoint.hitl_decision.decided_at_utc
+        == done["hitl_decision"]["decided_at_utc"]
+    )
 
 
 
