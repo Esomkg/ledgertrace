@@ -554,6 +554,8 @@
     ];
 
     let selectedRunId = null;
+    let renderedRunId = null;
+    let selectRequestSeq = 0;
     let cachedRuns = [];
 
     function esc(val) {
@@ -697,20 +699,37 @@
       }
     }
 
+    function setHitlButtonsDisabled(disabled) {
+      document.querySelectorAll("#hitlBox button.approve, #hitlBox button.reject").forEach(b => {
+        b.disabled = disabled;
+      });
+    }
+
     async function selectRun(runId) {
+      const seq = ++selectRequestSeq;
       selectedRunId = runId;
+      setHitlButtonsDisabled(true);
       renderRunsList();
       try {
         const state = await apiFetch(`/audits/${encodeURIComponent(runId)}`);
+        if (seq !== selectRequestSeq) return;
         renderRunDetail(state);
         const traces = await apiFetch(`/traces?run_id=${encodeURIComponent(runId)}`);
+        if (seq !== selectRequestSeq) return;
         renderTraces(traces);
       } catch (err) {
-        showNotice("auditNotice", "Failed to load run details: " + err.message, "error");
+        if (seq === selectRequestSeq) {
+          showNotice("auditNotice", "Failed to load run details: " + err.message, "error");
+        }
+      } finally {
+        if (seq === selectRequestSeq) {
+          setHitlButtonsDisabled(false);
+        }
       }
     }
 
     function renderRunDetail(state) {
+      renderedRunId = state.run_id;
       document.getElementById("emptyDetail").classList.add("hidden");
       document.getElementById("runDetail").classList.remove("hidden");
 
@@ -812,12 +831,14 @@
     }
 
     async function submitHitl(decision) {
-      if (!selectedRunId) return;
+      const targetRunId = renderedRunId;
+      if (!targetRunId) return;
       clearNotice("hitlNotice");
+      setHitlButtonsDisabled(true);
       try {
         const reviewer = document.getElementById("reviewerInput").value.trim() || "reviewer";
         const notes = document.getElementById("notesInput").value.trim();
-        const updated = await apiFetch(`/audits/${encodeURIComponent(selectedRunId)}/hitl`, {
+        const updated = await apiFetch(`/audits/${encodeURIComponent(targetRunId)}/hitl`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ decision, reviewer, notes }),
@@ -826,6 +847,8 @@
         await loadRuns(updated.run_id);
       } catch (err) {
         showNotice("hitlNotice", err.message, "error");
+      } finally {
+        setHitlButtonsDisabled(false);
       }
     }
 
