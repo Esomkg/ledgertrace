@@ -479,11 +479,11 @@
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
                   <div>
                     <label class="field-label" for="reviewerInput" style="margin-top:0;">Reviewer Identity</label>
-                    <input id="reviewerInput" type="text" value="cpa.reviewer@treasury.gov" />
+                    <input id="reviewerInput" type="text" placeholder="Enter your name or email" />
                   </div>
                   <div>
                     <label class="field-label" for="notesInput" style="margin-top:0;">Decision Notes</label>
-                    <input id="notesInput" type="text" value="Reviewed flagged anomalies and verified source schedules." />
+                    <input id="notesInput" type="text" placeholder="Document your verification findings" />
                   </div>
                 </div>
                 <div class="btn-row">
@@ -834,15 +834,25 @@
       const targetRunId = renderedRunId;
       if (!targetRunId) return;
       clearNotice("hitlNotice");
+      const reviewer = document.getElementById("reviewerInput").value.trim();
+      const notes = document.getElementById("notesInput").value.trim();
+      if (!reviewer) {
+        showNotice("hitlNotice", "Please enter your reviewer identity before submitting.", "error");
+        return;
+      }
+      if (!notes) {
+        showNotice("hitlNotice", "Please enter decision notes documenting your review.", "error");
+        return;
+      }
       setHitlButtonsDisabled(true);
       try {
-        const reviewer = document.getElementById("reviewerInput").value.trim() || "reviewer";
-        const notes = document.getElementById("notesInput").value.trim();
         const updated = await apiFetch(`/audits/${encodeURIComponent(targetRunId)}/hitl`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ decision, reviewer, notes }),
         });
+        document.getElementById("reviewerInput").value = "";
+        document.getElementById("notesInput").value = "";
         showNotice("hitlNotice", `Recorded ${decision}; run is now ${updated.status}.`, "ok");
         await loadRuns(updated.run_id);
       } catch (err) {
