@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,6 +37,26 @@ class LedgerTraceSettings(BaseSettings):
     environment: str = Field(
         default="dev",
         description="Deployment environment tag for OpenTelemetry resources and CloudWatch EMF dimensions.",
+    )
+    checkpoint_backend: Literal["sqlite", "dynamodb"] = Field(
+        default="sqlite",
+        description="Checkpoint persistence backend: local SQLite or AWS DynamoDB.",
+    )
+    dynamodb_table_name: str | None = Field(
+        default=None,
+        description="DynamoDB table name when checkpoint_backend='dynamodb'.",
+    )
+    trace_s3_bucket: str | None = Field(
+        default=None,
+        description="Optional S3 bucket for archiving OpenTelemetry traces and replay cassettes.",
+    )
+    aws_region: str = Field(
+        default="eu-north-1",
+        description="AWS region for DynamoDB and S3 clients.",
+    )
+    api_key: str | None = Field(
+        default=None,
+        description="Optional API key required via X-API-Key header on protected HTTP endpoints.",
     )
     sql_max_rows: int = Field(default=500, ge=1, le=10_000)
     sql_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)

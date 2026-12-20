@@ -13,3 +13,8 @@ build/
 *.duckdb.wal
 .env
 .DS_Store
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.terraform.lock.hcl
