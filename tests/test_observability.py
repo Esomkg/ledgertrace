@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -58,6 +60,9 @@ def test_otel_span_hierarchy_jsonl_export_and_summary(seeded_db: Path, tmp_path:
     emf_file = trace_dir / "metrics_emf.jsonl"
     assert spans_file.exists()
     assert emf_file.exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(spans_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(emf_file.stat().st_mode) == 0o600
 
     spans = load_spans_jsonl(spans_file)
     # 1 root + 7 DAG nodes + 5 tool calls (3 SQL + 1 Python + 1 Verifier) = 13 spans
@@ -123,10 +128,10 @@ def test_otel_error_spans_and_guardrail_event(seeded_db: Path, tmp_path: Path) -
     assert summaries[0].error_span_count >= 2
 
 
-def test_hitl_pause_and_resume_preserves_trace_id_and_emits_emf(
+def test_hitl_pause_and_resume_links_traces_and_emits_emf(
     seeded_db: Path, tmp_path: Path
 ) -> None:
-    """Pausing at HITL and resuming preserves original trace_id and emits EMF for both phases."""
+    """Pausing at HITL and resuming updates trace_id to the continuation trace and links previous_trace_id."""
     trace_dir = tmp_path / "traces_hitl"
     store = SqliteCheckpointStore(tmp_path / "cp_hitl.sqlite")
     tracer = AuditTracer(trace_dir=trace_dir, environment="staging")
@@ -144,9 +149,15 @@ def test_hitl_pause_and_resume_preserves_trace_id_and_emits_emf(
             auto_resume=True,
         )
         assert resumed.status == "COMPLETED"
-        assert resumed.trace_id == orig_trace_id
+        assert resumed.trace_id is not None
+        assert resumed.trace_id != orig_trace_id
     finally:
         tracer.shutdown()
+
+    spans = load_spans_jsonl(trace_dir / "spans.jsonl")
+    resume_root = next(s for s in spans if s.name == "audit.resume_run")
+    assert resume_root.trace_id == resumed.trace_id
+    assert resume_root.attributes["audit.previous_trace_id"] == orig_trace_id
 
     emf_lines = (trace_dir / "metrics_emf.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(emf_lines) == 2
@@ -158,6 +169,31 @@ def test_hitl_pause_and_resume_preserves_trace_id_and_emits_emf(
     assert second_emf["AuditHitlPaused"] == 0
     assert "_aws" in first_emf
     assert first_emf["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "LedgerTrace/AgentOps"
+
+
+def test_unwritable_telemetry_dir_does_not_abort_audit(seeded_db: Path, tmp_path: Path) -> None:
+    """Telemetry write failures are best-effort and must not abort a completed audit."""
+    blocker_file = tmp_path / "not_a_dir"
+    blocker_file.write_text("x", encoding="utf-8")
+    store = SqliteCheckpointStore(tmp_path / "cp_ro.sqlite")
+    tracer = AuditTracer(trace_dir=blocker_file)
+    try:
+        graph = AuditGraph(db_path=seeded_db, checkpoint_store=store, tracer=tracer)
+        state = graph.start_run(ein="13-1624100", run_id="audit-ro-telemetry")
+    finally:
+        tracer.shutdown()
+    assert state.status == "COMPLETED"
+
+
+def test_default_graph_tracer_does_not_retain_spans_in_memory(
+    seeded_db: Path, tmp_path: Path
+) -> None:
+    store = SqliteCheckpointStore(tmp_path / "cp_mem.sqlite")
+    graph = AuditGraph(db_path=seeded_db, checkpoint_store=store)
+    state = graph.start_run(ein="13-1624100", run_id="audit-no-mem")
+    assert state.status == "COMPLETED"
+    assert graph.tracer.exported_spans() == []
+    assert graph.tracer.emf_records() == []
 
 
 def test_emf_metric_schema_on_failed_state() -> None:
@@ -196,6 +232,13 @@ def test_failure_taxonomy_normalization_and_clustering(seeded_db: Path, tmp_path
     assert classify_failure("Identical tool call limit exceeded", guardrail_events=["loop_breaker:LB01"]) == "LOOP_CIRCUIT_BREAKER"
     assert classify_failure("Token budget exceeded", guardrail_events=["budget_breaker:BB01"]) == "BUDGET_EXCEEDED"
     assert classify_failure("ValueError: Invalid EIN format") == "INVALID_INPUT"
+    assert (
+        classify_failure(
+            "ValueError: No Form 990 filing found for EIN '99-9999999'",
+            failed_node="verifier",
+        )
+        == "VERIFIER_OR_DATA_ERROR"
+    )
 
     store = SqliteCheckpointStore(tmp_path / "cp_cluster.sqlite")
     graph = AuditGraph(db_path=seeded_db, checkpoint_store=store)
@@ -347,3 +390,44 @@ def test_cli_traces_and_triage_commands(seeded_db: Path, tmp_path: Path) -> None
         ],
     )
     assert bad_res.exit_code != 0
+
+    # HITL approve CLI exports continuation spans when --trace-dir is provided
+    hitl_trace_dir = tmp_path / "cli_hitl_traces"
+    pause_res = runner.invoke(
+        app,
+        [
+            "audit",
+            "--ein",
+            "36-4419208",
+            "--db-path",
+            str(seeded_db),
+            "--checkpoint-path",
+            str(cp_path),
+            "--trace-dir",
+            str(hitl_trace_dir),
+            "--json",
+        ],
+    )
+    assert pause_res.exit_code == 0, pause_res.output
+    paused_id = json.loads(pause_res.stdout)["run_id"]
+    approve_res = runner.invoke(
+        app,
+        [
+            "approve",
+            paused_id,
+            "--decision",
+            "APPROVE",
+            "--reviewer",
+            "auditor",
+            "--db-path",
+            str(seeded_db),
+            "--checkpoint-path",
+            str(cp_path),
+            "--trace-dir",
+            str(hitl_trace_dir),
+            "--json",
+        ],
+    )
+    assert approve_res.exit_code == 0, approve_res.output
+    hitl_spans = load_spans_jsonl(hitl_trace_dir / "spans.jsonl")
+    assert any(s.name == "audit.resume_run" for s in hitl_spans)
