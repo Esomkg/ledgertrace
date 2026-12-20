@@ -89,7 +89,8 @@ class TraceCassette(BaseModel):
                 f"Cassette integrity check failed: expected {expected}, found {self.cassette_sha256}."
             )
 
-    def save(self, path: Path, *, overwrite: bool = False) -> Path:
+    @staticmethod
+    def validate_save_path(path: Path, *, overwrite: bool = False) -> Path:
         target = Path(path)
         if os.name == "posix" and target.is_symlink():
             raise ValueError(f"Cassette path cannot be a symlink: {target}")
@@ -97,6 +98,10 @@ class TraceCassette(BaseModel):
             raise FileExistsError(
                 f"Immutable cassette already exists at '{target}'. Refusing to overwrite."
             )
+        return target
+
+    def save(self, path: Path, *, overwrite: bool = False) -> Path:
+        target = self.validate_save_path(path, overwrite=overwrite)
         target.parent.mkdir(parents=True, exist_ok=True)
         self.cassette_sha256 = self.compute_digest()
         content = self.model_dump_json(indent=2).encode("utf-8")

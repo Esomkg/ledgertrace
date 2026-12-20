@@ -201,6 +201,8 @@ def audit(
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON AuditState.")] = False,
 ) -> None:
     """Run the stateful multi-agent financial audit DAG with persistent checkpoints."""
+    if record_path is not None:
+        TraceCassette.validate_save_path(record_path)
     settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
     recorder = CassetteRecorder() if record_path is not None else None
     graph = _build_graph(settings, recorder=recorder)
@@ -257,6 +259,7 @@ def approve(
     settings = _build_settings(db_path=db_path, checkpoint_path=checkpoint_path)
     recorder: CassetteRecorder | None = None
     if record_path is not None:
+        TraceCassette.validate_save_path(record_path)
         initial_entries = None
         if record_from is not None:
             prior = TraceCassette.load(record_from)

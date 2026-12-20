@@ -337,6 +337,29 @@ def test_cli_record_approve_and_replay_full_hitl_run(
     paused = json.loads(audit_res.stdout)
     assert paused["status"] == "PAUSED_HITL"
 
+    # Existing output path must fail fast without consuming the paused run
+    colliding_res = runner.invoke(
+        app,
+        [
+            "approve",
+            paused["run_id"],
+            "--decision",
+            "APPROVE",
+            "--reviewer",
+            "senior-auditor",
+            "--db-path",
+            str(db_path),
+            "--checkpoint-path",
+            str(cp_path),
+            "--record-from",
+            str(paused_cassette),
+            "--record",
+            str(paused_cassette),
+            "--json",
+        ],
+    )
+    assert colliding_res.exit_code != 0
+
     approve_res = runner.invoke(
         app,
         [
