@@ -45,3 +45,14 @@ variable "budget_alert_emails" {
   type        = list(string)
   default     = []
 }
+
+variable "function_url_auth_type" {
+  description = "Authorization type for the Lambda Function URL. Defaults to AWS_IAM to prevent anonymous access."
+  type        = string
+  default     = "AWS_IAM"
+
+  validation {
+    condition     = contains(["AWS_IAM", "NONE"], var.function_url_auth_type)
+    error_message = "function_url_auth_type must be either 'AWS_IAM' or 'NONE'."
+  }
+}

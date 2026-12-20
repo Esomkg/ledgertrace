@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ledgertrace.agents.checkpoints import CheckpointStore, SqliteCheckpointStore
@@ -154,6 +155,13 @@ def create_app(
         )
         return graph, tracer
 
+    def _require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
+        if cfg.api_key:
+            if not x_api_key or not hmac.compare_digest(x_api_key, cfg.api_key):
+                raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header.")
+
+    auth_deps = [Depends(_require_api_key)]
+
     @api.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         sbx = SqlSandbox(db_path, max_rows=10, timeout_seconds=cfg.sql_timeout_seconds)
@@ -166,7 +174,7 @@ def create_app(
             filing_count=count,
         )
 
-    @api.get("/filings")
+    @api.get("/filings", dependencies=auth_deps)
     def list_filings() -> dict[str, Any]:
         sbx = SqlSandbox(db_path, max_rows=100, timeout_seconds=cfg.sql_timeout_seconds)
         res = sbx.execute(
@@ -180,7 +188,7 @@ def create_app(
             raise HTTPException(status_code=500, detail=res.error or "Failed to query filings.")
         return {"count": res.row_count, "filings": res.rows}
 
-    @api.post("/audits", response_model=AuditState)
+    @api.post("/audits", response_model=AuditState, dependencies=auth_deps)
     def start_audit(req: StartAuditRequest) -> AuditState:
         graph, tracer = _make_graph()
         try:
@@ -198,18 +206,18 @@ def create_app(
         finally:
             tracer.shutdown()
 
-    @api.get("/audits", response_model=list[AuditState])
+    @api.get("/audits", response_model=list[AuditState], dependencies=auth_deps)
     def list_audits(limit: int = Query(default=50, ge=1, le=500)) -> list[AuditState]:
         return store.list_runs(limit=limit)
 
-    @api.get("/audits/{run_id}", response_model=AuditState)
+    @api.get("/audits/{run_id}", response_model=AuditState, dependencies=auth_deps)
     def get_audit(run_id: str) -> AuditState:
         state = store.load(run_id)
         if state is None:
             raise HTTPException(status_code=404, detail=f"Audit run '{run_id}' not found.")
         return state
 
-    @api.post("/audits/{run_id}/hitl", response_model=AuditState)
+    @api.post("/audits/{run_id}/hitl", response_model=AuditState, dependencies=auth_deps)
     def submit_hitl_decision(run_id: str, req: HitlDecisionRequest) -> AuditState:
         graph, tracer = _make_graph()
         try:
@@ -231,7 +239,7 @@ def create_app(
         finally:
             tracer.shutdown()
 
-    @api.post("/audits/{run_id}/resume", response_model=AuditState)
+    @api.post("/audits/{run_id}/resume", response_model=AuditState, dependencies=auth_deps)
     def resume_audit(run_id: str) -> AuditState:
         graph, tracer = _make_graph()
         try:
@@ -245,7 +253,7 @@ def create_app(
         finally:
             tracer.shutdown()
 
-    @api.get("/traces", response_model=list[TraceSummary])
+    @api.get("/traces", response_model=list[TraceSummary], dependencies=auth_deps)
     def get_traces(run_id: str | None = Query(default=None)) -> list[TraceSummary]:
         spans = load_spans_jsonl(trace_dir / "spans.jsonl")
         summaries = summarize_traces(spans)
@@ -253,7 +261,7 @@ def create_app(
             summaries = [s for s in summaries if s.run_id == run_id]
         return summaries
 
-    @api.get("/triage", response_model=FailureTriageReport)
+    @api.get("/triage", response_model=FailureTriageReport, dependencies=auth_deps)
     def get_triage(limit: int = Query(default=200, ge=1, le=1000)) -> FailureTriageReport:
         runs = store.list_runs(limit=limit)
         instances = extract_failures_from_states(runs)
@@ -263,7 +271,7 @@ def create_app(
             source=f"api:{cfg.checkpoint_backend}",
         )
 
-    @api.post("/evals/run", response_model=EvalSuiteReport)
+    @api.post("/evals/run", response_model=EvalSuiteReport, dependencies=auth_deps)
     def run_eval_suite() -> EvalSuiteReport:
         runner = TrajectoryEvalRunner(db_path=db_path)
         return runner.run()

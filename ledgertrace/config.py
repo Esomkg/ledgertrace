@@ -54,6 +54,10 @@ class LedgerTraceSettings(BaseSettings):
         default="eu-north-1",
         description="AWS region for DynamoDB and S3 clients.",
     )
+    api_key: str | None = Field(
+        default=None,
+        description="Optional API key required via X-API-Key header on protected HTTP endpoints.",
+    )
     sql_max_rows: int = Field(default=500, ge=1, le=10_000)
     sql_timeout_seconds: float = Field(default=5.0, gt=0.1, le=60.0)
 

@@ -227,13 +227,13 @@ resource "aws_lambda_function_url" "api" {
   count = local.create_app ? 1 : 0
 
   function_name      = aws_lambda_function.api[0].function_name
-  authorization_type = "NONE"
+  authorization_type = var.function_url_auth_type
 
   cors {
     allow_credentials = false
     allow_origins     = ["*"]
     allow_methods     = ["GET", "POST"]
-    allow_headers     = ["content-type"]
+    allow_headers     = ["content-type", "x-api-key"]
     max_age           = 3600
   }
 }
