@@ -26,6 +26,7 @@ from ledgertrace.observability.clustering import (
 )
 from ledgertrace.observability.tracing import (
     AuditTracer,
+    SpanRecord,
     TraceSummary,
     load_spans_jsonl,
     summarize_traces,
@@ -92,28 +93,82 @@ def _archive_run_traces_to_s3(
     settings: LedgerTraceSettings,
     *,
     run_id: str,
-    trace_dir: Path,
+    trace_id: str | None,
+    spans: list[SpanRecord],
+    s3_client: Any | None = None,
 ) -> None:
-    """Best-effort upload of local spans/EMF files to S3 when LEDGERTRACE_TRACE_S3_BUCKET is set."""
-    if not settings.trace_s3_bucket:
+    """Best-effort upload of per-invocation spans to S3 keyed by (run_id, trace_id)."""
+    if not settings.trace_s3_bucket or not spans:
         return
     try:
-        import boto3
+        client = s3_client
+        if client is None:
+            import boto3
 
-        s3 = boto3.client("s3", region_name=settings.aws_region)
-        for filename in ("spans.jsonl", "metrics_emf.jsonl"):
-            local_file = trace_dir / filename
-            if local_file.exists():
-                key = f"traces/{settings.environment}/{run_id}/{filename}"
-                s3.upload_file(str(local_file), settings.trace_s3_bucket, key)
+            client = boto3.client("s3", region_name=settings.aws_region)
+        trace_suffix = trace_id or spans[0].trace_id
+        key = f"traces/{settings.environment}/{run_id}/{trace_suffix}_spans.jsonl"
+        body = "\n".join(span.model_dump_json() for span in spans) + "\n"
+        client.put_object(
+            Bucket=settings.trace_s3_bucket,
+            Key=key,
+            Body=body.encode("utf-8"),
+            ContentType="application/x-ndjson",
+        )
     except Exception as exc:  # pragma: no cover - best-effort cloud archival
         logger.warning("Best-effort S3 trace archival failed for %s: %s", run_id, exc)
+
+
+def _load_s3_spans(
+    settings: LedgerTraceSettings,
+    *,
+    run_id: str | None = None,
+    s3_client: Any | None = None,
+) -> list[SpanRecord]:
+    """Best-effort read of archived per-run SpanRecords from S3."""
+    if not settings.trace_s3_bucket:
+        return []
+    try:
+        client = s3_client
+        if client is None:
+            import boto3
+
+            client = boto3.client("s3", region_name=settings.aws_region)
+        prefix = f"traces/{settings.environment}/"
+        if run_id is not None:
+            prefix = f"{prefix}{run_id}/"
+
+        records: list[SpanRecord] = []
+        continuation_token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": settings.trace_s3_bucket, "Prefix": prefix}
+            if continuation_token is not None:
+                kwargs["ContinuationToken"] = continuation_token
+            resp = client.list_objects_v2(**kwargs)
+            for obj in resp.get("Contents", []):
+                key = str(obj.get("Key", ""))
+                if not key.endswith("_spans.jsonl"):
+                    continue
+                body = client.get_object(Bucket=settings.trace_s3_bucket, Key=key)["Body"].read()
+                text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else str(body)
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        records.append(SpanRecord.model_validate_json(stripped))
+            if not resp.get("IsTruncated"):
+                break
+            continuation_token = resp.get("NextContinuationToken")
+        return records
+    except Exception as exc:  # pragma: no cover - best-effort cloud read
+        logger.warning("Best-effort S3 trace read failed: %s", exc)
+        return []
 
 
 def create_app(
     *,
     settings: LedgerTraceSettings | None = None,
     checkpoint_store: CheckpointStore | None = None,
+    s3_client: Any | None = None,
 ) -> FastAPI:
     """Create a configured LedgerTrace FastAPI control-plane application."""
     cfg = settings or LedgerTraceSettings()
@@ -135,7 +190,7 @@ def create_app(
             trace_dir=trace_dir,
             environment=cfg.environment,
             emit_emf_to_stdout=(cfg.checkpoint_backend == "dynamodb"),
-            retain_in_memory=False,
+            retain_in_memory=bool(cfg.trace_s3_bucket),
         )
         graph = AuditGraph(
             db_path=db_path,
@@ -202,7 +257,13 @@ def create_app(
                 objective=req.objective,
                 run_id=req.run_id,
             )
-            _archive_run_traces_to_s3(cfg, run_id=state.run_id, trace_dir=trace_dir)
+            _archive_run_traces_to_s3(
+                cfg,
+                run_id=state.run_id,
+                trace_id=state.trace_id,
+                spans=tracer.exported_spans,
+                s3_client=s3_client,
+            )
             return state
         except GuardrailViolation as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -233,7 +294,13 @@ def create_app(
                 notes=req.notes,
                 auto_resume=True,
             )
-            _archive_run_traces_to_s3(cfg, run_id=state.run_id, trace_dir=trace_dir)
+            _archive_run_traces_to_s3(
+                cfg,
+                run_id=state.run_id,
+                trace_id=state.trace_id,
+                spans=tracer.exported_spans,
+                s3_client=s3_client,
+            )
             return state
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -249,7 +316,13 @@ def create_app(
         graph, tracer = _make_graph()
         try:
             state = graph.resume_run(run_id)
-            _archive_run_traces_to_s3(cfg, run_id=state.run_id, trace_dir=trace_dir)
+            _archive_run_traces_to_s3(
+                cfg,
+                run_id=state.run_id,
+                trace_id=state.trace_id,
+                spans=tracer.exported_spans,
+                s3_client=s3_client,
+            )
             return state
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -260,8 +333,12 @@ def create_app(
 
     @api.get("/traces", response_model=list[TraceSummary], dependencies=auth_deps)
     def get_traces(run_id: str | None = Query(default=None)) -> list[TraceSummary]:
-        spans = load_spans_jsonl(trace_dir / "spans.jsonl")
-        summaries = summarize_traces(spans)
+        local_spans = load_spans_jsonl(trace_dir / "spans.jsonl")
+        s3_spans = _load_s3_spans(cfg, run_id=run_id, s3_client=s3_client)
+        merged: dict[tuple[str, str], SpanRecord] = {}
+        for span in (*local_spans, *s3_spans):
+            merged[(span.trace_id, span.span_id)] = span
+        summaries = summarize_traces(list(merged.values()))
         if run_id is not None:
             summaries = [s for s in summaries if s.run_id == run_id]
         return summaries
