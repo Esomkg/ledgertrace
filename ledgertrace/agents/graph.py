@@ -90,19 +90,22 @@ class AuditGraph:
         if state.status == "PAUSED_HITL" and state.hitl_decision is None:
             return state
 
-        if (
-            state.ledger_db_path is not None
-            and Path(state.ledger_db_path).resolve() != self.db_path.resolve()
-        ):
-            raise ValueError(
-                f"Audit run '{run_id}' was started against ledger '{state.ledger_db_path}', "
-                f"cannot resume against different ledger '{self.db_path.resolve()}'."
-            )
+        self._validate_ledger_match(state)
 
         state.status = "RUNNING"
         state.error = None
         self.checkpoint_store.save(state)
         return self._execute_from_state(state, fail_at_node=fail_at_node)
+
+    def _validate_ledger_match(self, state: AuditState) -> None:
+        if (
+            state.ledger_db_path is not None
+            and Path(state.ledger_db_path).resolve() != self.db_path.resolve()
+        ):
+            raise ValueError(
+                f"Audit run '{state.run_id}' was started against ledger '{state.ledger_db_path}', "
+                f"cannot resume against different ledger '{self.db_path.resolve()}'."
+            )
 
     def record_hitl_decision(
         self,
@@ -130,6 +133,8 @@ class AuditGraph:
                 f"Audit run '{run_id}' already has an HITL decision recorded "
                 f"by '{state.hitl_decision.reviewer}'."
             )
+        if auto_resume:
+            self._validate_ledger_match(state)
 
         expected_version = state.version
         state.hitl_decision = HitlDecision(

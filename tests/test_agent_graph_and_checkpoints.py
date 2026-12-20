@@ -213,6 +213,17 @@ def test_resume_rejects_mismatched_ledger_db(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="different ledger"):
         AuditGraph(db_path=db_b, checkpoint_store=store).resume_run(crashed.run_id)
 
+    # Wrong-ledger approve must fail BEFORE persisting hitl_decision
+    paused = AuditGraph(db_path=db_a, checkpoint_store=store).start_run(ein="36-4419208")
+    assert paused.status == "PAUSED_HITL"
+    with pytest.raises(ValueError, match="different ledger"):
+        AuditGraph(db_path=db_b, checkpoint_store=store).record_hitl_decision(
+            paused.run_id, decision="APPROVE", reviewer="wrong-ledger-reviewer", auto_resume=True
+        )
+    reloaded = store.load(paused.run_id)
+    assert reloaded is not None
+    assert reloaded.hitl_decision is None
+
 
 def test_competing_hitl_reviews_cannot_overwrite_recorded_decision(
     env_paths: tuple[Path, Path],
