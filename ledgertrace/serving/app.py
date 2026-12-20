@@ -212,7 +212,10 @@ def create_app(
 
     def _require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
         if cfg.api_key:
-            if not x_api_key or not hmac.compare_digest(x_api_key, cfg.api_key):
+            if not x_api_key or not hmac.compare_digest(
+                x_api_key.encode("utf-8"),
+                cfg.api_key.encode("utf-8"),
+            ):
                 raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header.")
 
     auth_deps = [Depends(_require_api_key)]
