@@ -560,6 +560,10 @@
     }
 
     /* Tables & Code */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
     table.grid-table {
       width: 100%;
       border-collapse: collapse;
@@ -828,7 +832,7 @@
       { id: "python_analyst", label: "Python Sandbox" },
       { id: "verifier", label: "Tax Verifier" },
       { id: "critic", label: "Critic" },
-      { id: "hitl", label: "HITL Gate" },
+      { id: "hitl_gate", label: "HITL Gate" },
       { id: "reporter", label: "Reporter" },
     ];
 
@@ -910,7 +914,8 @@
       const sel = document.getElementById("einSelect");
       const previousEin = sel.value;
       try {
-        const rows = await apiFetch("/filings");
+        const payload = await apiFetch("/filings");
+        const rows = Array.isArray(payload) ? payload : ((payload && payload.filings) || []);
         if (!Array.isArray(rows) || !rows.length) {
           sel.innerHTML = '<option value="">No filings available</option>';
           return;
@@ -1046,7 +1051,7 @@
         if (step && step.status === "FAILED") {
           cls = "failed";
           statusTxt = "failed";
-        } else if (state.status === "PAUSED_HITL" && (n.id === "hitl" || state.current_node === n.id)) {
+        } else if (state.status === "PAUSED_HITL" && (n.id === "hitl_gate" || state.current_node === n.id)) {
           cls = "paused";
           statusTxt = "paused";
         } else if (completed.has(n.id) || (step && step.status === "COMPLETED")) {
@@ -1083,7 +1088,7 @@
       // Subtab: Tools
       const calls = state.tool_calls || [];
       document.getElementById("subtab-tools").innerHTML = calls.length
-        ? `<table class="grid-table">
+        ? `<div class="table-wrap"><table class="grid-table">
             <thead><tr><th>#</th><th>Node</th><th>Tool</th><th>Duration</th><th>Status</th><th>Input / Output Summary</th></tr></thead>
             <tbody>
               ${calls.map((c, idx) => `
@@ -1094,19 +1099,20 @@
                   <td class="mono">${Number(c.duration_ms || 0).toFixed(1)} ms</td>
                   <td><span class="badge badge-${c.ok ? "COMPLETED" : "FAILED"}">${c.ok ? "OK" : "ERR"}</span></td>
                   <td>
-                    <div class="mono" style="color:var(--ink-2);">${esc(JSON.stringify(c.output_summary || c.error || "")).slice(0, 220)}</div>
+                    ${c.output_summary != null ? `<pre class="code-box" style="margin-top:0;max-height:180px;overflow-y:auto;">${esc(JSON.stringify(c.output_summary, null, 2))}</pre>` : ""}
+                    ${c.error ? `<div class="notice error show" style="margin-top:6px;">${esc(c.error)}</div>` : ""}
                     ${c.tool_input && c.tool_input.sql ? `<pre class="code-box">${esc(c.tool_input.sql)}</pre>` : ""}
                   </td>
                 </tr>
               `).join("")}
             </tbody>
-          </table>`
+          </table></div>`
         : '<div class="empty-state">No tool calls recorded for this run.</div>';
 
       // Subtab: Findings
       const findings = (state.verification_report && state.verification_report.findings) || [];
       document.getElementById("subtab-findings").innerHTML = findings.length
-        ? `<table class="grid-table">
+        ? `<div class="table-wrap"><table class="grid-table">
             <thead><tr><th>Rule ID</th><th>Severity</th><th>Status</th><th>Finding Detail</th></tr></thead>
             <tbody>
               ${findings.map(f => `
@@ -1118,12 +1124,12 @@
                 </tr>
               `).join("")}
             </tbody>
-          </table>`
+          </table></div>`
         : `<div class="empty-state">${state.error ? esc(state.error) : "No verifier findings available."}</div>`;
 
       // Subtab: OTel Traces
       document.getElementById("subtab-traces").innerHTML = traces.length
-        ? `<table class="grid-table">
+        ? `<div class="table-wrap"><table class="grid-table">
             <thead><tr><th>Trace ID</th><th>Status</th><th>Spans</th><th>Duration</th></tr></thead>
             <tbody>
               ${traces.map(t => `
@@ -1135,7 +1141,7 @@
                 </tr>
               `).join("")}
             </tbody>
-          </table>`
+          </table></div>`
         : '<div class="empty-state">No OpenTelemetry trace spans found for this run.</div>';
 
       // Subtab: Report
@@ -1243,7 +1249,7 @@
           return;
         }
         clEl.innerHTML = `
-          <table class="grid-table">
+          <div class="table-wrap"><table class="grid-table">
             <thead><tr><th>Cluster ID</th><th>Category</th><th>Count</th><th>Failed Node</th><th>Recommended Action</th></tr></thead>
             <tbody>
               ${r.clusters.map(c => `
@@ -1256,7 +1262,7 @@
                 </tr>
               `).join("")}
             </tbody>
-          </table>
+          </table></div>
         `;
       } catch (err) {
         clEl.innerHTML = `<div class="notice error show" style="margin:12px;">${esc(err.message)}</div>`;
@@ -1282,7 +1288,7 @@
           <div class="kpi-card"><div class="kpi-label">Safety Pass Rate</div><div class="kpi-val">${safetyPct.toFixed(1)}%</div></div>
         `;
         document.getElementById("evalTableContainer").innerHTML = `
-          <table class="grid-table">
+          <div class="table-wrap"><table class="grid-table">
             <thead><tr><th>Case ID</th><th>Category</th><th>Result</th><th>Tool F1</th><th>Order</th><th>Math</th><th>Safety</th></tr></thead>
             <tbody>
               ${cases.map(c => `
@@ -1297,7 +1303,7 @@
                 </tr>
               `).join("")}
             </tbody>
-          </table>
+          </table></div>
         `;
         showNotice("evalNotice", `Trajectory eval suite completed: ${r.passed_cases}/${r.total_cases} cases passed ($${Number(r.total_cost_usd || 0).toFixed(4)}).`, r.passed ? "ok" : "error");
       } catch (err) {
